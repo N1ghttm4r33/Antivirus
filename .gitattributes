@@ -1,0 +1,7 @@
+data/abuseipdb-s100-all.ipv4 filter=lfs diff=lfs merge=lfs -text
+data/signatures.csv filter=lfs diff=lfs merge=lfs -text
+data/abuseipdb-s100-30d.ipv4 filter=lfs diff=lfs merge=lfs -text
+cscb.csv filter=lfs diff=lfs merge=lfs -text
+ssl_blacklist.csv filter=lfs diff=lfs merge=lfs -text
+urls.txt filter=lfs diff=lfs merge=lfs -text
+yara-rules-ful.yar filter=lfs diff=lfs merge=lfs -text

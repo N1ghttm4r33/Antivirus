@@ -1,0 +1,20 @@
+[package]
+name = "antivirus-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+antivirus-common = { path = "../antivirus-common" }
+
+aya-ebpf = { workspace = true }
+aya-log-ebpf = { workspace = true }
+network-types = { workspace = true }
+
+libc = "0.2"
+
+[build-dependencies]
+which = { workspace = true }
+
+[[bin]]
+name = "antivirus"
+path = "src/main.rs"
