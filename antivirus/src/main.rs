@@ -157,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let rules_path = "/home/n1ghtm4r33/RustroverProjects/antivirus/data/yara-rules-full.yar";
+    let rules_path = "/media/n1ghtm4r33/Disco Local (E)/RustroverProjects/antivirus/data/yara-rules-full.yar";
     let mut compiler = yara_x::Compiler::new();
 
     let rules_content = std::fs::read_to_string(rules_path)
