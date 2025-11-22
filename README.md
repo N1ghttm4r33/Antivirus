@@ -1,4 +1,28 @@
-# antivirus
+#🛡️ Antivirus eBPF Security Framework
+
+O Antivirus eBPF Security Framework é um projeto de segurança avançado que utiliza o eBPF (extended Berkeley Packet Filter) para implementar um sistema de defesa multicamadas diretamente no kernel Linux. Ele combina um firewall de rede (XDP) de alto desempenho com um módulo de monitoramento de segurança do sistema (LSM), permitindo detecção e mitigação de ameaças com latência mínima.
+
+##✨ Características Principais
+
+    XDP-Powered Firewall: Implanta lógica de firewall no fast-path de rede, antes que os pacotes cheguem à pilha TCP/IP do kernel.
+
+        Bloqueio de IP: Utiliza Bloom Filters para bloquear instantaneamente IPs maliciosos carregados de fontes como o AbuseIPDB.
+
+        Análise de Comportamento: Implementa um sistema de Reputação de IP para detectar spoofing (variância de TTL), ataques de DDoS (bursts de pacotes) e Port Scanning.
+
+    LSM Security Monitor: Hooks (pontos de engate) de segurança no kernel para monitorar eventos críticos do sistema.
+
+        Execução de Binários: Rastreia a execução de novos programas (bprm_check_security).
+
+        Acesso a Arquivos: Monitora a abertura de arquivos (file_open).
+
+    Detecção de Malware/Ameaças (Userspace): Envio de payloads e caminhos de arquivos para o userspace para análise aprofundada usando Yara-X (implementação de alta performance do Yara).
+
+    Arquitetura Full-Stack Rust: eBPF e código userspace escritos em Rust, utilizando a framework aya para tooling e carregamento.
+
+##🚀 Estrutura do Projeto
+
+O projeto é configurado como um Cargo Workspace para separar claramente os componentes de userspace e kernel:
 
 ## Prerequisites
 
