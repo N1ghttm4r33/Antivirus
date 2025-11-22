@@ -60,3 +60,7 @@ CC=${ARCH}-linux-musl-gcc cargo build --package antivirus --release \
 ```
 The cross-compiled program `target/${ARCH}-unknown-linux-musl/release/antivirus` can be
 copied to a Linux server or VM and run there.
+
+# 🛑 Como Desanexar e Finalizar
+
+O programa eBPF (xdp_firewall e os hooks LSM) permanecerá ativo no kernel enquanto o processo host (antivirus) estiver em execução. Ao finalizar o processo host normalmente (ex: Ctrl+C ou término do programa), a library aya garante que os programas eBPF sejam automaticamente desanexados e descarregados do kernel, limpando o sistema.
