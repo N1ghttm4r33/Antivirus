@@ -24,6 +24,11 @@ O Antivirus eBPF Security Framework é um projeto de segurança avançado que ut
 
 O projeto é configurado como um Cargo Workspace para separar claramente os componentes de userspace e kernel:
 
+Componente,Tipo,Descrição
+antivirus-ebpf,Kernel (eBPF),"Contém os programas xdp_firewall, check_security, e file_open. Lida com o processamento de pacotes e eventos de segurança."
+antivirus,Userspace (Host),"A aplicação Rust que carrega os programas eBPF, injeta a BLOCKLIST e roda o scanner Yara-X contra os eventos de segurança recebidos."
+antivirus-common,Shared,"Contém structs e tipos de dados compartilhados (ex: LsmEventBin, PacketEvent, ReputationScore) usados pelo eBPF e pelo userspace."
+
 ## Prerequisites
 
 1. stable rust toolchains: `rustup toolchain install stable`
