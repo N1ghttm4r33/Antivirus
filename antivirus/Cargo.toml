@@ -20,9 +20,23 @@ yara-x = { workspace = true }
 bytes = { workspace = true }
 bytemuck = { workspace = true }
 memmap2 = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
+md5 = { workspace = true }
 bloomfilter = { workspace = true }
 hex = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+hyperscan = { workspace = true }
+
+sysinfo = { workspace = true }
+dashmap = { workspace = true }
+fst = { workspace = true }
+object-pool = { workspace = true }
+once_cell = { workspace = true }
+lief = { workspace = true }
 
 [build-dependencies]
 anyhow = { workspace = true }
