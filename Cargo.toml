@@ -4,11 +4,11 @@ members = ["antivirus", "antivirus-common", "antivirus-ebpf"]
 default-members = ["antivirus", "antivirus-common"]
 
 [workspace.dependencies]
-aya = { version = "0.13.1", default-features = false}
-aya-build = { version = "0.1.2", default-features = false }
-aya-ebpf = { version = "0.1.1", default-features = false }
-aya-log = { version = "0.2.1", default-features = false }
-aya-log-ebpf = { version = "0.1.1", default-features = false }
+aya = { version = "0.14.0", default-features = false}
+aya-build = { version = "0.2.0", default-features = false }
+aya-ebpf = { version = "0.2.1", default-features = false }
+aya-log = { version = "0.3.0", default-features = false }
+aya-log-ebpf = { version = "0.2.0", default-features = false }
 
 anyhow = { version = "1", default-features = false }
 # `std` feature is currently required to build `clap`.
@@ -33,14 +33,18 @@ bloomfilter = { version = "3.0.1", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.197", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.114", default-features = false, features = ["alloc"] }
-hyperscan = { version = "0.3.2", default-features = false, features = ["compile", "runtime"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 sysinfo = { version = "*" }
 dashmap = { version = "*", default-features = false }
 fst = { version = "*", default-features = false }
 object-pool = { version= "*", default-features = false }
 once_cell = { version = "*", default-features = false }
 lief = { version = "*", default-features = false }
+lru_cache = "0.1"
+
+[profile.release]
+debug = 0
 
 [profile.release.package.antivirus-ebpf]
 debug = 2
-codegen-units = 1
+codegen-units = 16

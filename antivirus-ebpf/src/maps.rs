@@ -1,0 +1,232 @@
+use aya_ebpf::macros::map;
+use aya_ebpf::maps::{Array, BloomFilter, LruHashMap, PerCpuArray, RingBuf};
+use aya_ebpf::helpers::bpf_ktime_get_ns;
+
+// Constantes de eventos LSM
+pub const LSM_EVENT_OPEN: u8 = b'f';
+pub const LSM_EVENT_SOCKET_CONNECT: u8 = b'c';
+pub const LSM_EVENT_SOCKET_BIND: u8 = b'd';
+pub const LSM_EVENT_INODE_RENAME: u8 = b'r';
+pub const LSM_EVENT_INODE_UNLINK: u8 = b'e';
+pub const LSM_EVENT_KERNEL_READ_FILE: u8 = b'k';
+pub const LSM_EVENT_KERNEL_LOAD_DATA: u8 = b'l';
+pub const LSM_EVENT_TASK_FIX_SETUID: u8 = b't';
+pub const LSM_EVENT_COMMIT_CREDS: u8 = b'v';
+pub const LSM_EVENT_USERNS_CREATE: u8 = b'u';
+pub const LSM_EVENT_SETNS: u8 = b's';
+pub const LSM_EVENT_UNSHARE: u8 = b'n';
+pub const LSM_EVENT_INODE_SETATTR: u8 = b'a';
+pub const LSM_EVENT_PATH_LINK: u8 = b'K';
+pub const LSM_EVENT_PATH_SYMLINK: u8 = b'S';
+pub const LSM_EVENT_KEY_PERMISSION: u8 = b'P';
+pub const LSM_EVENT_MMAP_FILE: u8 = b'm';
+pub const LSM_EVENT_FILE_IOCTL: u8 = b'I';
+pub const LSM_EVENT_SOCKET_CREATE: u8 = b'o';
+pub const LSM_EVENT_CAPSET: u8 = b'C';
+pub const LSM_EVENT_SB_MOUNT: u8 = b'M';
+pub const LSM_EVENT_SHM_ALLOC_SECURITY: u8 = b'H';
+pub const LSM_EVENT_BPF: u8 = b'p';
+pub const LSM_EVENT_EXECVE: u8 = b'x';
+pub const LSM_EVENT_PROCESS_EXIT: u8 = b'z';
+/// Bloqueio síncrono no kernel: open para ESCRITA em block device.
+pub const LSM_EVENT_DEV_WRITE: u8 = b'W';
+/// Exec negada sincronamente pelo kernel via EXEC_DECISION_MAP (respawn).
+pub const LSM_EVENT_EXEC_DENIED: u8 = b'X';
+
+// Constantes de eventos de rede
+pub const REASON_PORT_SCAN: u8 = 1;
+pub const REASON_XMAS_SCAN: u8 = 3;
+pub const REASON_MALFORMED: u8 = 4;
+pub const REASON_SUSPICIOUS_PAYLOAD: u8 = 5;
+
+#[map(name = "AYA_LOGS")]
+pub static mut AYA_LOGS: RingBuf = RingBuf::with_byte_size(1 << 17, 0);
+
+// Hashmap de IPs bloqueados do AbuseIPDB
+#[map]
+pub static mut BLOCKLIST: BloomFilter<u32> = BloomFilter::with_max_entries(400000, 0);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TempBlock {
+    pub until: u64,
+}
+
+#[map(name = "temp_block")]
+pub static mut TEMP_BLOCK: LruHashMap<u32, TempBlock> =
+    LruHashMap::with_max_entries(8192, 0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecKey {
+    pub inode: u64,
+    pub dev: u64,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecDecision {
+    pub verdict: u8,      // 0 = unknown, 1 = allow, 2 = deny
+    pub expires_at: u64,  // ktime_ns
+}
+
+#[map(name = "EXEC_DECISION_MAP")]
+pub static mut EXEC_DECISION_MAP: LruHashMap<ExecKey, ExecDecision> =
+    LruHashMap::<ExecKey, ExecDecision>::with_max_entries(16384, 0);
+
+#[repr(C)]
+pub struct NetEvent {
+    pub timestamp_ns: u64,
+    pub kind: u8,
+    pub src_ip: u32,
+    pub dst_port: u16,
+    pub proto: u8,
+    pub reason: u8,
+    pub payload_len: u8,
+    pub payload: [u8; 256],
+}
+
+#[repr(C)]
+pub struct LsmEvent {
+    pub ts_ns: u64,
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub event_type: u8,
+    pub payload_len: u16,
+    pub comm: [u8; 16],
+    pub payload: [u8; 256],
+    pub kind: u8, // 1 = bprm_check_security, 2 = file_open, 3 = execve
+    pub exec_key: ExecKey,
+}
+
+#[map(name = "LSM_EVENTS")]
+pub static mut LSM_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 24, 0);
+
+#[map(name = "NET_EVENTS")]
+pub static mut NET_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 24, 0);
+
+#[map(name = "AGENT_PID")]
+pub static mut AGENT_PID: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Flag (0/1) que habilita a política de bloqueio síncrono de escrita em
+/// block devices (anti-wipe/MBR). Independente de SIGNAL_ENABLED; definida
+/// pelo userspace conforme `features.block_dev_write` da config.
+#[map(name = "DEV_WRITE_BLOCK")]
+pub static mut DEV_WRITE_BLOCK: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Flag (0/1) que habilita o `bpf_send_signal` no kernel. Definida pelo
+/// userspace conforme `features.bpf_signal` da config; default desligado.
+#[map(name = "SIGNAL_ENABLED")]
+pub static mut SIGNAL_ENABLED: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Contadores de descarte por RingBuf (per-CPU):
+/// 0 = NET_EVENTS, 1 = LSM_EVENTS, 2 = tracepoints.
+/// Lido pelo userspace a cada ciclo de métricas para detectar perda sob carga.
+#[map(name = "DROP_COUNTS")]
+pub static mut DROP_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(4, 0);
+
+#[inline(always)]
+pub fn record_ring_drop(idx: u32) {
+    unsafe {
+        if let Some(c) = DROP_COUNTS.get_ptr_mut(idx) {
+            *c = (*c).wrapping_add(1);
+        }
+    }
+}
+
+// Rate-limit (throttle) para evitar flood no RingBuffer
+#[map]
+pub static mut EVENT_THROTTLE: PerCpuArray<u64> = PerCpuArray::with_max_entries(32, 0);
+
+// Contador de modificações de arquivo por processo
+#[map]
+pub static mut FS_MOD_COUNTS: LruHashMap<u32, u32> = LruHashMap::with_max_entries(4096, 0);
+
+/// Chave de fluxo para bloqueio fino (IP + porta + protocolo), evitando
+/// bloquear IPs inteiros compartilhados (NAT/CDN).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FlowKey {
+    pub src_ip: u32,
+    pub dst_port_be: u16,
+    pub proto: u8,
+    pub _pad: u8,
+}
+
+/// TTL do bloqueio por fluxo (1 hora em ns).
+pub const FLOW_BLOCK_TTL_NS: u64 = 60 * 60 * 1_000_000_000;
+
+#[map(name = "FLOW_BLOCK")]
+pub static mut FLOW_BLOCK: LruHashMap<FlowKey, u64> = LruHashMap::with_max_entries(16384, 0);
+
+#[inline(always)]
+unsafe fn now_ns() -> u64 {
+    aya_ebpf::helpers::bpf_ktime_get_ns()
+}
+
+/// Verifica se o fluxo está bloqueado e ainda dentro do TTL.
+#[inline(always)]
+pub fn is_flow_blocked(key: &FlowKey) -> bool {
+    unsafe {
+        match FLOW_BLOCK.get(key) {
+            Some(ts) => now_ns().saturating_sub(*ts) < FLOW_BLOCK_TTL_NS,
+            None => false,
+        }
+    }
+}
+
+// Intervalo mínimo entre eventos do mesmo tipo (1 segundo em ns)
+pub const THROTTLE_NS: u64 = 1_000_000_000;
+
+// Constantes úteis para os filtros
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+pub const FMODE_WRITE: u32 = 0x2; // Flag de arquivo aberto para escrita
+/// Máscara de tipo de arquivo: block device (S_IFBLK).
+pub const S_IFBLK: u32 = 0o060000;
+
+// Constantes XDP
+pub const XDP_DROP: u32 = 1;
+pub const XDP_PASS: u32 = 2;
+
+// Constante para tamanho máximo de payload
+pub const MAX_PAYLOAD: usize = 256;
+
+#[inline(always)]
+pub fn block_ip(address: u32) -> bool {
+    unsafe { BLOCKLIST.contains(&address).is_ok() }
+}
+
+#[inline(always)]
+pub fn is_temp_blocked(ip: u32) -> bool {
+    let now = unsafe { bpf_ktime_get_ns() };
+
+    if let Some(e) = unsafe { TEMP_BLOCK.get(&ip) } {
+        if now < e.until {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+pub fn should_emit_throttled(event_type: u8) -> bool {
+    unsafe {
+        let now = bpf_ktime_get_ns();
+        let idx = event_type as u32 % 32;
+
+        if let Some(last_ts_ptr) = EVENT_THROTTLE.get_ptr_mut(idx) {
+            let last_ts = *last_ts_ptr;
+            if now.saturating_sub(last_ts) < THROTTLE_NS {
+                return false;
+            }
+            *last_ts_ptr = now;
+            return true;
+        }
+    }
+    // Se falhar ao acessar o mapa, permite emitir (fail-open)
+    true
+}

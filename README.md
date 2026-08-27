@@ -1,66 +1,87 @@
 # 🛡️ Antivirus eBPF Security Framework
 
-O Antivirus eBPF Security Framework é um projeto de segurança avançado que utiliza o eBPF (extended Berkeley Packet Filter) para implementar um sistema de defesa multicamadas diretamente no kernel Linux. Ele combina um firewall de rede (XDP) de alto desempenho com um módulo de monitoramento de segurança do sistema (LSM), permitindo detecção e mitigação de ameaças com latência mínima.
+Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](https://aya-rs.dev)) para inspecionar rede e eventos de segurança **no kernel**, e um pipeline de actors em **Rust (tokio)** no userspace para detecção, scoring e resposta. Escrito 100% em Rust — kernel e userspace.
 
-## ✨ Características Principais
+## ✨ Arquitetura
 
-    XDP-Powered Firewall: Implanta lógica de firewall no fast-path de rede, antes que os pacotes cheguem à pilha TCP/IP do kernel.
+```
+┌─────────────────────────── KERNEL (eBPF) ───────────────────────────┐
+│  xdp_firewall        → firewall no fast-path (BloomFilter BLOCKLIST)│
+│  24 LSM hooks        → bprm_check_security, file_open, mmap_file,   │
+│    (BTF)               socket_*, inode_*, task_kill, bpf, ...       │
+│  2 tracepoints       → sys_enter_execve, sched_process_exit         │
+│  Rings: NET_EVENTS (16MB) · LSM_EVENTS (16MB) · DROP_COUNTS (per-CPU)│
+│  Maps:  AGENT_PID (self-defense) · SIGNAL_ENABLED · BLOCKLIST        │
+│         FLOW_BLOCK · EXEC_DECISION_MAP                              │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ ringbuf (mmap)
+┌────────────────────────── USERSPACE (tokio) ────────────────────────┐
+│ net_reader ──► net_scan_actor (engine de regex, 40+ regras) ─┐      │
+│ lsm_reader ──► hash_actor (ClamAV .hdb/.mdb/.hsb)            ├─► decision_engine
+│                  elif_actor (certificados CSCB)              │        │
+│                  yara_actor (YARA-X, on-demand) ─────────────┘   blocklist_actor
+│ threat_engine (scoring) · posture_scanner · binary_analysis      (Bloom no kernel)
+└─────────────────────────────────────────────────────────────────────┘
+```
 
-        Bloqueio de IP: Utiliza Bloom Filters para bloquear instantaneamente IPs maliciosos carregados de fontes como o AbuseIPDB.
+## 🧩 Componentes (Cargo Workspace)
 
-        Análise de Comportamento: Implementa um sistema de Reputação de IP para detectar spoofing (variância de TTL), ataques de DDoS (bursts de pacotes) e Port Scanning.
+| Crate | Camada | Descrição |
+|---|---|---|
+| `antivirus-ebpf` | Kernel (eBPF) | `xdp_firewall`, 24 hooks LSM (BTF), tracepoints de exec/saída de processo, maps e rings. |
+| `antivirus` | Userspace | Carrega o eBPF e roda os actors: leitores de ring, scan engine, hash/YARA/ELiF, decision engine, blocklist, postura. |
+| `antivirus-common` | Compartilhado | Structs compartilhados (LsmEventBin, NetEvent, FlowKey, bindings). |
 
-    LSM Security Monitor: Hooks (pontos de engate) de segurança no kernel para monitorar eventos críticos do sistema.
+## 🔍 Detecção
+- **Rede (XDP + ring NET):** bloqueio de IP via BloomFilter (AbuseIPDB), reputação de IP (variância de TTL, bursts, port scan), bloqueio fino por fluxo (`FLOW_BLOCK`), detecção de DNS malicioso (URLhaus → BloomFilter), fingerprint TLS **JA3** para C2.
+- **Payload (net_scan_actor):** engine de regex (`regex::bytes::RegexSet`) com 40+ regras — reverse shell, command injection, web attack/SQLi, crypto mining, CVEs (Log4Shell, Shellshock, Spring4Shell), destruição de disco — com correlação de score por fluxo (janela de 300s) e deduplicação de offset.
+- **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
+- **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
+- **Postura:** varredura periódica (5 min) de unidades systemd suspeitas, cron, lockdown de kernel, com severidades CRITICAL/WARNING/INFO.
+- **Resposta:** `decision_engine` decide `BlockIP` / `KillProcess`, persiste decisões em disco e as restaura no boot; `bpf_send_signal` opcional para containment no kernel.
+- **Self-defense:** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus.
 
-        Execução de Binários: Rastreia a execução de novos programas (bprm_check_security).
+## ⚡ Resposta no kernel (síncrona, sem round-trip)
 
-        Acesso a Arquivos: Monitora a abertura de arquivos (file_open).
+Ações aplicadas **dentro do hook eBPF**, antes do dano — o userspace só recebe o alerta/auditoria:
 
-    Detecção de Malware/Ameaças (Userspace): Envio de payloads e caminhos de arquivos para o userspace para análise aprofundada usando Yara-X (implementação de alta performance do Yara).
+- **Anti-wipe (MEMZ-like):** com `features.block_dev_write = true` na config, o hook `file_open` nega com `-EACCES` qualquer open-para-escrita em **block device** (`dd of=/dev/sda`, `wipefs`, overwrite de MBR). *Fail-open:* default `false` (quebra ferramentas legítimas de disco quando armada) e sempre permite o próprio agente.
+- **Quarentena de binário morto (anti-respawn):** quando o `decision_engine` mata um processo, o binário dele entra em `EXEC_DECISION_MAP` com `verdict=deny` (24h, persistido em disco). Qualquer respawn morre **no kernel** em `bprm_check_security` — sem corrida.
+- **Watchdog:** se o binário morto tentar renascer ≥2× (eventos `ExecDenied`), o engine escala: mata o **pai** no `PROCESS_TREE`, coloca o binário do pai em deny persistente e emite `🚨 WATCHDOG DETECTADO` — cortando o loop de respawn na origem.
+- Métricas correspondentes na linha de métricas: `kernel_dev_blocks`, `kernel_exec_denied`, `respawn_events`.
 
-    Arquitetura Full-Stack Rust: eBPF e código userspace escritos em Rust, utilizando a framework aya para tooling e carregamento.
+## 📊 Observabilidade
 
-## 🚀 Estrutura do Projeto
+- Linha única de métricas a cada 10s: `Metrics: net_events=… file_events=… ring_drops_* kernel_dev_blocks=… respawn_events=…`
+- Watchdog dos leitores de ring: snapshot mmap (`ring_diag`) detecta anel cheio com cabeça `BUSY` e alerta `STUCK` antes de perda de eventos.
+- Diagnóstico detalhado de ring (`*_RING_DIAG`, `*_READER_DIAG`) e log de boot em nível `debug` — ative com `RUST_LOG=debug`.
 
-O projeto é configurado como um Cargo Workspace para separar claramente os componentes de userspace e kernel:
+## 🛠 Pré-requisitos
 
-Componente,Tipo,Descrição
-antivirus-ebpf,Kernel (eBPF),"Contém os programas xdp_firewall, check_security, e file_open. Lida com o processamento de pacotes e eventos de segurança."
-antivirus,Userspace (Host),"A aplicação Rust que carrega os programas eBPF, injeta a BLOCKLIST e roda o scanner Yara-X contra os eventos de segurança recebidos."
-antivirus-common,Shared,"Contém structs e tipos de dados compartilhados (ex: LsmEventBin, PacketEvent, ReputationScore) usados pelo eBPF e pelo userspace."
+1. stable rust toolchain: `rustup toolchain install stable`
+2. nightly com rust-src: `rustup toolchain install nightly --component rust-src`
+3. bpf-linker: `cargo install bpf-linker`
+4. (cross-compile) target musl + LLVM + toolchain C
 
-## Prerequisites
+## 🚀 Build & Run
 
-1. stable rust toolchains: `rustup toolchain install stable`
-1. nightly rust toolchains: `rustup toolchain install nightly --component rust-src`
-1. (if cross-compiling) rustup target: `rustup target add ${ARCH}-unknown-linux-musl`
-1. (if cross-compiling) LLVM: (e.g.) `brew install llvm` (on macOS)
-1. (if cross-compiling) C toolchain: (e.g.) [`brew install filosottile/musl-cross/musl-cross`](https://github.com/FiloSottile/homebrew-musl-cross) (on macOS)
-1. bpf-linker: `cargo install bpf-linker` (`--no-default-features` on macOS)
+```shell
+cargo build --release -p antivirus
+sudo ./target/release/antivirus --iface wlp3s0 [--config caminho/av.toml]
+```
 
-## Build & Run
-
-Use `cargo build`, `cargo check`, etc. as normal. Run your program with:
+Ou via cargo com runner:
 
 ```shell
 cargo run --release --config 'target."cfg(all())".runner="sudo -E"'
 ```
 
-Cargo build scripts are used to automatically build the eBPF correctly and include it in the
-program.
+> O carregamento de eBPF/LSM exige root (`CAP_BPF`, `CAP_PERFMON`/`CAP_SYS_ADMIN`).
 
-## Cross-compiling on macOS
+## 🧹 Desanexo
 
-Cross compilation should work on both Intel and Apple Silicon Macs.
+Os programas eBPF (XDP + LSM + tracepoints) ficam ativos enquanto o processo host vive. Ao finalizar (Ctrl+C), a aya desanexa e descarrega tudo automaticamente.
 
-```shell
-CC=${ARCH}-linux-musl-gcc cargo build --package antivirus --release \
-  --target=${ARCH}-unknown-linux-musl \
-  --config=target.${ARCH}-unknown-linux-musl.linker=\"${ARCH}-linux-musl-gcc\"
-```
-The cross-compiled program `target/${ARCH}-unknown-linux-musl/release/antivirus` can be
-copied to a Linux server or VM and run there.
+## 📁 Bases de dados (opcionais — modo degradado se ausentes)
 
-# 🛑 Como Desanexar e Finalizar
-
-O programa eBPF (xdp_firewall e os hooks LSM) permanecerá ativo no kernel enquanto o processo host (antivirus) estiver em execução. Ao finalizar o processo host normalmente (ex: Ctrl+C ou término do programa), a library aya garante que os programas eBPF sejam automaticamente desanexados e descarregados do kernel, limpando o sistema.
+`data/abuseipdb-s100-30d.ipv4`, `data/urls.txt` (URLhaus), `data/cscb.csv`, `data/main/*.hdb|mdb|hsb`, `data/daily/*`.

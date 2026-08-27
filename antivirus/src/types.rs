@@ -1,0 +1,301 @@
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use aya::Pod;
+use serde::{Deserialize, Serialize};
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HyperscanRule {
+    // ============================================================
+    // EXECUTION
+    // ============================================================
+    RemoteShell,
+    ReverseShell,
+    CommandInjection,
+    PayloadDownload,
+    PayloadExecution,
+
+    // ============================================================
+    // COMMAND & CONTROL
+    // ============================================================
+    Beaconing,
+    DnsTunneling,
+    ApiC2,
+    SshTunneling,
+
+    // ============================================================
+    // WINDOWS / CROSS-PLATFORM
+    // ============================================================
+    PowerShell,
+    WindowsLolbin,
+    UnixLolbin,
+
+    // ============================================================
+    // DISCOVERY / MOVEMENT / COLLECTION
+    // ============================================================
+    Discovery,
+    LateralMovement,
+    Collection,
+    Exfiltration,
+
+    // ============================================================
+    // PRIVILEGE / DEFENSE
+    // ============================================================
+    MemoryExploit,
+    Persistence,
+    DefenseEvasion,
+    AntiForensics,
+    PrivilegeEscalation,
+    CredentialAccess,
+
+    // ============================================================
+    // EXPLOIT / WEB / IMPACT
+    // ============================================================
+    ExploitCVE,
+    WebAttack,
+    Impact,
+
+    // ============================================================
+    // RESOURCE HIJACKING
+    // ============================================================
+    CryptoMining,
+}
+
+
+#[derive(Debug, Clone)]
+pub enum Severity {
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Critical = 4,
+}
+
+#[derive(Debug, Clone)]
+pub struct HyperscanNetEvent {
+    pub src_ip: u32,
+    pub dst_port: u16,
+    pub proto: u8,
+    pub rule: HyperscanRule,
+    pub severity: Severity,
+    pub matched_text: [u8; 256],
+    pub start_offset: u64,
+    pub end_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HyperscanScoreState {
+    pub total: f64,
+    pub rule_hits: HashMap<HyperscanRule, u32>,
+    pub seen_classes: HashSet<crate::binary_analysis::TechniqueClass>,
+    pub last_seen: Instant,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetEventKind {
+    EarlyMalformed = 0,
+    NetObserved = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetObservation {
+    DroppedByXdp(u8),
+    Malformed,
+    SuspiciousPayload,
+    Unknown(u8),
+}
+
+#[derive(Debug, Clone)]
+pub enum ThreatEvent {
+    Net {
+        src_ip: u32,
+        kind: NetEventKind,
+        dst_port: u16,
+        proto: u8,
+        reason: NetObservation,
+        payload: [u8; 256],
+    },
+    FileExec {
+        pid: u32,
+        uid: u32,
+        path_hash: [u8; 32],
+    },
+    FileAccess {
+        pid: u32,
+        uid: u32,
+        path_hash: [u8; 32],
+    },
+    YaraMatch {
+        pid: u32,
+        uid: u32,
+        rule_id: u64,
+        file_hash: [u8; 32],
+        exec_key: ExecKey,
+    },
+    HyperscanNet(HyperscanNetEvent),
+    HashMatch {
+        pid: u32,
+        uid: u32,
+        verdict: crate::signature_db::ScanVerdict,
+        exec_key: ExecKey,
+        file_hash: [u8; 32],
+        path: String,
+    },
+    ElifBinary {
+        scan_job: ScanJob,
+        elif: crate::binary_analysis::BinaryFeatures,
+    },
+    SuspiciousBind { pid: u32, port: u16 },
+    RansomwareBehavior { pid: u32 },
+    CertificateBlacklisted { pid: u32, path: String },
+    MaliciousDns { src_ip: u32, domain: String },
+    /// Fingerprint JA3 de ClientHello presente na blacklist de C2.
+    TlsFingerprint {
+        src_ip: u32,
+        sni: Option<String>,
+        ja3_md5: String,
+    },
+    /// Exec negada SINCRONAMENTE no kernel (EXEC_DECISION_MAP verdict=deny).
+    /// Vem do hook bprm_check_security com o exec_key do binário — base do
+    /// detector de respawn (watchdog) no decision_engine.
+    ExecDenied {
+        pid: u32,
+        uid: u32,
+        exec_key: ExecKey,
+    },
+    /// Escrita em block device bloqueada NO kernel pela política anti-wipe.
+    DevWriteBlocked {
+        pid: u32,
+        uid: u32,
+    },
+}
+
+impl ThreatEvent {
+    pub fn resolve_pid(&self) -> Option<u32> {
+        match self {
+            ThreatEvent::FileExec { pid, .. }
+            | ThreatEvent::FileAccess { pid, .. }
+            | ThreatEvent::YaraMatch { pid, .. }
+            | ThreatEvent::HashMatch { pid, .. }
+            | ThreatEvent::SuspiciousBind { pid, .. }
+            | ThreatEvent::CertificateBlacklisted { pid, .. }
+            | ThreatEvent::RansomwareBehavior { pid, .. }
+            | ThreatEvent::ExecDenied { pid, .. }
+            | ThreatEvent::DevWriteBlocked { pid, .. } => Some(*pid),
+            ThreatEvent::ElifBinary { scan_job, .. } => Some(scan_job.pid),
+            ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| *v),
+            ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| *v),
+            ThreatEvent::TlsFingerprint { .. } => None,
+        }
+    }
+
+    pub fn resolve_key(&self) -> ScoreKey {
+        if let Some(pid) = self.resolve_pid() {
+            ScoreKey::Process(pid)
+        } else {
+            match self {
+                ThreatEvent::MaliciousDns { src_ip, .. } => ScoreKey::IP(*src_ip),
+                ThreatEvent::Net { src_ip, .. } => ScoreKey::IP(*src_ip),
+                ThreatEvent::TlsFingerprint { src_ip, .. } => ScoreKey::IP(*src_ip),
+                ThreatEvent::HyperscanNet(ev) => ScoreKey::IP(ev.src_ip),
+                _ => ScoreKey::Unknown,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Decision {
+    Allow,
+    Observe,
+    BlockIP(u32),
+    /// Bloqueio fino por fluxo (IP+porta), poupando IPs compartilhados.
+    BlockFlow { ip: u32, port: u16 },
+    KillProcess(u32),
+    FreezeProcess(u32),
+    QuarantineFile { path: String, hash: [u8; 32] },
+    DenyExec(ExecKey),
+    AllowExec(ExecKey),
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreatScore {
+    pub net: f32,
+    pub file: f32,
+    pub yara: f32,
+    pub hyperscan: f32,
+    pub hash: f32,
+    pub elif: f32,
+    pub hyperscan_state: Option<HyperscanScoreState>,
+    pub last_update: Instant,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+pub enum ScoreKey {
+    IP(u32),
+    Process(u32),
+    File(u32),
+    Unknown,
+}
+
+pub fn decay(score: &mut ThreatScore) {
+    let now = Instant::now();
+    let dt = now.duration_since(score.last_update).as_secs_f32();
+    let lambda = 0.5_f32.powf(dt / 60.0);
+    score.net *= lambda;
+    score.file *= lambda;
+    score.yara *= lambda;
+    score.hyperscan *= lambda;
+    score.last_update = now;
+}
+
+pub fn clamp(v: f32, max: f32) -> f32 {
+    v.min(max)
+}
+
+impl ThreatScore {
+    pub fn total(&self) -> f32 {
+        clamp(self.net, 40.0) * 0.4
+            + clamp(self.file, 30.0) * 0.2
+            + clamp(self.hyperscan, 50.0) * 0.3
+            + clamp(self.yara, 80.0) * 0.6
+            + clamp(self.elif, 50.0) * 0.45
+            + clamp(self.hash, 80.0) * 0.5
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BlockCmd {
+    Insert(u32),
+    /// Bloqueio fino de fluxo (IP + porta destino), TTL 1h no kernel.
+    InsertFlow { ip: u32, port: u16 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanJob {
+    pub path: String,
+    pub pid: u32,
+    pub uid: u32,
+    pub exec_key: ExecKey,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ExecKey {
+    pub inode: u64,
+    pub dev: u64,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+unsafe impl Pod for ExecKey {}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ExecDecision {
+    pub verdict: u8,
+    pub expires_at: u64,
+}
+
+unsafe impl Pod for ExecDecision {}
