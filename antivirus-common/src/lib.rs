@@ -17,3 +17,19 @@ pub struct FlowKey {
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
+
+// ---------------------------------------------------------------------------
+// Bits da máscara POLICY_FLAGS (compartilhada eBPF <-> userspace).
+//
+// O userspace escreve a máscara no map `POLICY_FLAGS`; o kernel consulta com
+// `policy_bit()`. Cada bit autoriza UMA heurística de enforcement síncrono.
+// Todos default OFF (= observar e reportar); o modo agressivo (`kill_all` na
+// config) liga todos de uma vez.
+// ---------------------------------------------------------------------------
+pub const POLICY_KILL_RWX: u32 = 1 << 0;
+pub const POLICY_KILL_MEMFD: u32 = 1 << 1;
+pub const POLICY_KILL_PTRACE: u32 = 1 << 2;
+pub const POLICY_KILL_C2_PORTS: u32 = 1 << 3;
+
+pub const POLICY_KILL_ALL: u32 =
+    POLICY_KILL_RWX | POLICY_KILL_MEMFD | POLICY_KILL_PTRACE | POLICY_KILL_C2_PORTS;

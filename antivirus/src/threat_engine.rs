@@ -520,6 +520,54 @@ pub fn decide(
             return Some(crate::Decision::KillProcess(*pid));
         }
 
+        // ======================================================
+        // ENFORCEMENT OBSERVADO NO KERNEL (política gated)
+        // ======================================================
+        // RWX de binário NÃO-verificado: sinal forte de staging de código
+        // (T1620), mas JITs legítimos fazem RWX — por isso o sinal só decide
+        // com contexto (score acumulado do processo) e nunca mata sozinho.
+        ThreatEvent::RwxAttempt { pid, exec_key, .. } => {
+            score.elif += 25.0;
+
+            // Deny preventivo só com evidência acumulada: o binário volta a
+            // ser negado no kernel (EXEC_DECISION_MAP), que é exatamente o
+            // caso de uso do containment "analisa agora, executa a sentença
+            // na próxima execução".
+            if current_total >= 60.0 {
+                return Some(crate::Decision::DenyExec(*exec_key));
+            }
+            // Processo repetitivo de RWX sem base legítima: escala para kill
+            // direto do processo (a quarentena do binário acontece no kill).
+            if current_total >= 90.0 {
+                return Some(crate::Decision::KillProcess(*pid));
+            }
+        }
+
+        ThreatEvent::MemfdExec { .. } => {
+            // Execução sem arquivo em disco: legítimo em tooling (containers,
+            // process-substitution), suspeito em cadeia com outros sinais.
+            score.file += 10.0;
+        }
+
+        ThreatEvent::PtraceObserved { .. } => {
+            // T1055: probing de injeção. Baixo peso sozinho (debuggers),
+            // relevante em correlação.
+            score.file += 8.0;
+        }
+
+        ThreatEvent::SuspiciousConnect { src_ip, port, .. } => {
+            score.net += 20.0;
+
+            // Connect para porta de C2 com score acumulado: bloqueia o fluxo
+            // (não o IP inteiro — pode ser compartilhado).
+            if current_total >= 50.0 {
+                return Some(crate::Decision::BlockFlow {
+                    ip: *src_ip,
+                    port: *port,
+                });
+            }
+        }
+
         ThreatEvent::TlsFingerprint { src_ip, .. } => {
             // JA3/JA4 blacklist conhecido.
             score.net += 70.0;
@@ -789,6 +837,16 @@ pub fn decide(
             return Some(
                 crate::Decision::FreezeProcess(*pid)
             );
+        }
+
+        // ======================================================
+        // KERNEL-ENFORCED (já tratados no decision_engine; aqui
+        // são apenas reconhecidos para manter o match exaustivo)
+        // ======================================================
+
+        ThreatEvent::ExecDenied { .. } | ThreatEvent::DevWriteBlocked { .. } => {
+            // O kernel já negou a ação (bprm_check_security / file_open).
+            // Não há decisão adicional a tomar aqui.
         }
 
         // ======================================================

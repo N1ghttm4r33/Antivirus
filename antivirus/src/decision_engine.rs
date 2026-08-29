@@ -100,6 +100,17 @@ pub fn get_inherited_score(pid: u32, scores: &HashMap<crate::ScoreKey, crate::Th
 
 const DECISIONS_LOG_PATH: &str = "/var/lib/antivirus/decisions.log";
 
+/// Garante que o diretório do log de decisões existe. Sem isso o `persist()`
+/// falhava com ENOENT silenciosamente (o `/var/lib/antivirus` nunca era
+/// criado) e NENHUMA decisão sobrevivia a um reboot.
+pub fn ensure_decisions_dir() {
+    if let Some(dir) = std::path::Path::new(DECISIONS_LOG_PATH).parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("falha ao criar {}: {e}", dir.display());
+        }
+    }
+}
+
 pub async fn persist(decision: &Decision) -> anyhow::Result<()> {
     let mut f = tokio::fs::OpenOptions::new()
         .create(true)
@@ -137,8 +148,12 @@ pub async fn restore_from_disk(
         };
         match d {
             Decision::DenyExec(key) => {
+                // O deny restaurado recebe TTL reduzido (1h, não 24h): após um
+                // reboot não é possível comparar ktime (monotônico) com o
+                // wall-clock gravado, e re-anudar 24h viraria ban permanente
+                // de binário em kill falso-positivo.
                 let mut map = exec_map.lock().await;
-                let _ = insert_exec_decision(&mut map, key, 2);
+                let _ = insert_exec_decision_with_ttl(&mut map, key, 2, 60);
                 restored += 1;
             }
             Decision::AllowExec(key) => {
@@ -169,15 +184,28 @@ pub fn insert_exec_decision(
     exec_key: ExecKey,
     verdict: u8,
 ) -> anyhow::Result<()> {
+    let ttl_min = match verdict {
+        2 => 24 * 60,
+        1 => 60,
+        _ => return Ok(()),
+    };
+    insert_exec_decision_with_ttl(map, exec_key, verdict, ttl_min)
+}
+
+/// Insere uma decisão com TTL em MINUTOS (a partir de agora). O ktime do
+/// kernel é monotônico; aqui usamos a diferença relativa (agora + ttl), que
+/// é o mesmo padrão do `insert_exec_decision` original.
+pub fn insert_exec_decision_with_ttl(
+    map: &mut aya::maps::HashMap<aya::maps::MapData, ExecKey, ExecDecision>,
+    exec_key: ExecKey,
+    verdict: u8,
+    ttl_minutes: u64,
+) -> anyhow::Result<()> {
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos() as u64;
 
-    let ttl_ns = match verdict {
-        2 => 24 * 60 * 60 * 1_000_000_000u64,
-        1 => 1 * 60 * 60 * 1_000_000_000u64,
-        _ => return Ok(()),
-    };
+    let ttl_ns = ttl_minutes.saturating_mul(60).saturating_mul(1_000_000_000);
 
     let entry = ExecDecision {
         verdict,
@@ -247,7 +275,7 @@ pub async fn decision_engine(
 
     while let Some(event) = rx.recv().await {
         // ---- Watchdog: binário MORTO tentou renascer (deny veio do kernel).
-        if let ThreatEvent::ExecDenied { pid, exec_key } = &event {
+        if let ThreatEvent::ExecDenied { pid, exec_key, .. } = &event {
             let kills = {
                 let entry = killed.entry(*exec_key).and_modify(|(n, _)| *n += 1).or_insert((1, Instant::now()));
                 entry.0
@@ -264,7 +292,9 @@ pub async fn decision_engine(
                         unsafe { libc::kill(ppid as i32, libc::SIGKILL); }
                         log::warn!(" pai {ppid} morto: respawn loop cortado na origem");
                         if let Some(pkey) = exec_key_of_pid(ppid as u32) {
-                            let _ = insert_exec_decision(&mut exec_map.lock().await, pkey, 2);
+                            let mut map = exec_map.lock().await;
+                            let _ = insert_exec_decision(&mut map, pkey, 2);
+                            drop(map);
                             let _ = persist(&Decision::DenyExec(pkey)).await;
                         }
                     }

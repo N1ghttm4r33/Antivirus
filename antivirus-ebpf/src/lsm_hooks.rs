@@ -10,12 +10,15 @@ use crate::maps::{LSM_EVENT_SB_MOUNT, LSM_EVENT_SETNS, LSM_EVENT_SHM_ALLOC_SECUR
 use crate::maps::{LSM_EVENT_SOCKET_BIND, LSM_EVENT_SOCKET_CONNECT, LSM_EVENT_SOCKET_CREATE};
 use crate::maps::{LSM_EVENT_TASK_FIX_SETUID, LSM_EVENT_UNSHARE, LSM_EVENT_USERNS_CREATE};
 use crate::maps::{LSM_EVENT_FILE_IOCTL, LSM_EVENT_DEV_WRITE, LSM_EVENT_EXEC_DENIED, EXEC_DECISION_MAP, AGENT_PID, DEV_WRITE_BLOCK, SIGNAL_ENABLED, should_emit_throttled, block_ip, is_temp_blocked, is_flow_blocked};
+use crate::maps::{policy_bit, is_trusted_exec};
+use crate::maps::{LSM_EVENT_RWX, LSM_EVENT_MEMFD_EXEC, LSM_EVENT_PTRACE_BLOCK, LSM_EVENT_SUSPICIOUS_CONNECT};
+use antivirus_common::{POLICY_KILL_RWX, POLICY_KILL_MEMFD, POLICY_KILL_PTRACE, POLICY_KILL_C2_PORTS};
 use crate::maps::LSM_EVENT_INODE_UNLINK;
 use crate::maps::LSM_EVENT_INODE_RENAME;
 use crate::maps::{PROT_WRITE, PROT_EXEC, FMODE_WRITE, S_IFBLK};
 use aya_ebpf::helpers::{bpf_get_current_uid_gid, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes};
 use aya_ebpf::helpers::bpf_d_path;
-use antivirus_common::bindings::{file, task_struct, linux_binprm, super_block, dentry, inode};
+use antivirus_common::bindings::{file, task_struct, linux_binprm, super_block, dentry, inode, mm_struct};
 
 // Constantes
 const AF_INET: u16 = 2;
@@ -57,6 +60,37 @@ fn not_agent() -> bool {
     let agent_pid = unsafe { AGENT_PID.get(0) }.copied().unwrap_or(0);
     let cur_tgid = bpf_get_current_pid_tgid() as u32;
     agent_pid == 0 || cur_tgid != agent_pid
+}
+
+/// ExecKey do binário do processo ATUAL via `task->mm->exe_file->f_inode`,
+/// com a mesma formulação de `bprm_check_security` (inode/dev/size/mtime).
+/// Usado pelos hooks de RWX para consultar `TRUSTED_EXEC` e não punir JITs
+/// legítimos (V8/Electron, JVM, Mesa/llvmpipe). `None` = sem contexto
+/// (kernel thread / mm ausente).
+#[inline(always)]
+unsafe fn current_exec_key() -> Option<crate::maps::ExecKey> {
+    let task = aya_ebpf::helpers::bpf_get_current_task() as *const task_struct;
+    if task.is_null() { return None; }
+    let mm: *mut mm_struct = bpf_probe_read_kernel(&(*task).mm).unwrap_or(core::ptr::null_mut());
+    if mm.is_null() { return None; }
+    // `exe_file` vive no bloco anônimo gerado pela bindgen.
+    let exe_file: *mut file = bpf_probe_read_kernel(&(*mm).__bindgen_anon_1.exe_file).unwrap_or(core::ptr::null_mut());
+    if exe_file.is_null() { return None; }
+    let f_inode: *mut inode = bpf_probe_read_kernel(&(*exe_file).f_inode).unwrap_or(core::ptr::null_mut());
+    if f_inode.is_null() { return None; }
+    let i_ino: u64 = bpf_probe_read_kernel(&(*f_inode).i_ino).unwrap_or(0);
+    if i_ino == 0 { return None; }
+    let i_size: i64 = bpf_probe_read_kernel(&(*f_inode).i_size).unwrap_or(0);
+    let mtime: i64 = bpf_probe_read_kernel(&(*f_inode).__i_mtime.tv_sec).unwrap_or(0);
+    let sb_ptr: *mut super_block = bpf_probe_read_kernel(&(*f_inode).i_sb).unwrap_or(core::ptr::null_mut());
+    if sb_ptr.is_null() { return None; }
+    let dev: u64 = bpf_probe_read_kernel(&(*sb_ptr).s_dev).unwrap_or(0).into();
+    Some(crate::maps::ExecKey {
+        inode: i_ino,
+        dev,
+        size: i_size as u64,
+        mtime: mtime as u64,
+    })
 }
 
 #[repr(C)]
@@ -134,6 +168,10 @@ unsafe fn emit_lsm_event_key(event_type: u8, src: *const u8, max_len: usize, exe
         b'p' => 6,
         b'x' => 7,
         b'z' => 8,
+        b'F' => 9,
+        b'R' => 10,
+        b'Q' => 11,
+        b'J' => 12,
         _ => 0,
     };
 
@@ -222,15 +260,20 @@ pub fn check_security(ctx: LsmContext) -> i32 {
                 
                 if is_memfd {
                     // memfd_exec (T1651/T1204): tooling legítimo também usa
-                    // (bash/podman/containers, process-substitution). Fail-open:
-                    // só bloqueia com enforcement armado e não-agente; senão,
-                    // detecta (emite) e deixa passar.
-                    if signal_enabled_and_not_agent() {
+                    // (bash/podman/containers, process-substitution; ex.: o
+                    // próprio Firefox lança filhos via memfd+fexecve).
+                    // SEMPRE reporta ao userspace; só bloqueia com a política
+                    // `kill_memfd` armada e fora do agente (modo lab/CTF).
+                    emit_lsm_event_str(LSM_EVENT_MEMFD_EXEC, buf_ptr, len);
+                    if policy_bit(POLICY_KILL_MEMFD) && signal_enabled_and_not_agent() {
                         return -13;
                     }
                 }
 
-                emit_lsm_event_str(b'b', buf_ptr, len);
+                // Carrega o exec_key REAL do binário em execução: sem isso o
+                // userspace recebia chave zerada (quebrava a correlação
+                // hash/ELiF/YARA e o DenyExec - negava o inode 0!).
+                emit_lsm_event_key(b'b', buf_ptr, len, exec_key);
             }
             Err(_) => {}
         }
@@ -292,31 +335,54 @@ pub fn file_open(ctx: LsmContext) -> i32 {
 
 // LSM Hook: file_mprotect - Prevenção de RWX
 //
-// Fail-open (OWASP: disponibilidade + menor privilégio): só bloqueia RWX
-// quando o enforcement está armado e o alvo não é o agente. Sem isso, negar
-// incondicionalmente quebra JITs legítimos (V8/Node, Java, .NET, jogos) e
-// até o próprio agente (ex. alocação RWX do Hyperscan/libhs).
+// Política explícita: RWX é observado (evento `R` com exec_key) e só é
+// NEGADO com `policy.kill_rwx` armado. Binários em TRUSTED_EXEC (JITs
+// legítimos: V8/Electron, JVM, Mesa/llvmpipe) NUNCA são punidos.
 #[lsm(hook = "file_mprotect")]
 pub fn file_mprotect(ctx: LsmContext) -> i32 {
     let reqprot = ctx.arg::<u64>(1);
 
     if (reqprot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
-        if signal_enabled_and_not_agent() {
-            return -1;
+        let cur = unsafe { current_exec_key() };
+        let trusted = cur
+            .as_ref()
+            .map(|k| is_trusted_exec(k))
+            .unwrap_or(false);
+        if !trusted {
+            let deny = policy_bit(POLICY_KILL_RWX) && signal_enabled_and_not_agent();
+            if should_emit_throttled(LSM_EVENT_RWX) {
+                let flag: u8 = u8::from(deny);
+                let key = cur.unwrap_or(crate::maps::ExecKey {
+                    inode: 0, dev: 0, size: 0, mtime: 0,
+                });
+                unsafe {
+                    emit_lsm_event_key(LSM_EVENT_RWX, &flag as *const u8, 1, key);
+                }
+            }
+            if deny {
+                return -1;
+            }
         }
     }
     0
 }
 
-// LSM Hook: ptrace_access_check - Anti-injeção
+// LSM Hook: ptrace_access_check - Anti-injeção (T1055)
 //
-// Fail-open: bloqueia ptrace apenas com enforcement armado e não-agente,
-// permitindo debuggers/profilers legítimos (gdb, strace, IDEs) por padrão.
+// Sempre reporta; só NEGA com `policy.kill_ptrace` armado (e não-agente),
+// preservando debuggers/profilers legítimos por padrão.
 #[lsm(hook = "ptrace_access_check")]
 pub fn ptrace_access_check(_ctx: LsmContext) -> i32 {
     let uid = (bpf_get_current_uid_gid() & 0xFFFFFFFF) as u32;
-    if uid != 0 && signal_enabled_and_not_agent() {
-        return -1;
+    if uid != 0 {
+        unsafe {
+            if should_emit_throttled(LSM_EVENT_PTRACE_BLOCK) {
+                emit_lsm_event_str(LSM_EVENT_PTRACE_BLOCK, core::ptr::null(), 0);
+            }
+        }
+        if policy_bit(POLICY_KILL_PTRACE) && signal_enabled_and_not_agent() {
+            return -1;
+        }
     }
     0
 }
@@ -353,13 +419,20 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
                     }
 
                     // Portas típicas de C2 / movimento lateral (T1071/T1043):
-                    // com enforcement armado e não-agente, bloqueia; senão,
-                    // apenas sinaliza. Evita quebrar serviços legítimos
-                    // (ex.: adb na 5555, jupyter na 8888).
-                    if matches!(dst_port, 4444 | 1337 | 4445 | 8888 | 1234 | 5555)
-                        && signal_enabled_and_not_agent()
-                    {
-                        return -1;
+                    // SEMPRE reportam (evento `J` com a porta); só bloqueiam
+                    // com `policy.kill_c2_ports` armado. Evita quebrar serviços
+                    // legítimos (ex.: adb na 5555, jupyter na 8888) por padrão.
+                    if matches!(dst_port, 4444 | 1337 | 4445 | 8888 | 1234 | 5555) {
+                        if should_emit_throttled(LSM_EVENT_SUSPICIOUS_CONNECT) {
+                            // payload = ip (4, native) + porta (2, big-endian)
+                            let mut payload = [0u8; 6];
+                            payload[..4].copy_from_slice(&ip_bytes);
+                            payload[4..].copy_from_slice(&dst_port.to_be_bytes());
+                            emit_lsm_event_str(LSM_EVENT_SUSPICIOUS_CONNECT, payload.as_ptr(), 6);
+                        }
+                        if policy_bit(POLICY_KILL_C2_PORTS) && signal_enabled_and_not_agent() {
+                            return -1;
+                        }
                     }
 
                     let payload = ip_bytes;
@@ -532,18 +605,33 @@ pub fn key_permission(_ctx: LsmContext) -> i32 {
 
 // LSM Hook: mmap_file
 //
-// Fail-open: RWX só é bloqueado com enforcement armado e não-agente; senão,
-// apenas detecta (emite evento) e deixa passar. Evita quebrar alocação RWX
-// legítima e o próprio agente.
+// Política explícita: RWX é observado (evento `R` com exec_key) e só é
+// NEGADO (com kill) com `policy.kill_rwx` armado. Binários em TRUSTED_EXEC
+// (JITs legítimos: V8/Electron, JVM, Mesa/llvmpipe) NUNCA são punidos —
+// elimina o kill silencioso que derrubava navegadores/apps gráficos.
 #[lsm(hook = "mmap_file")]
 pub fn mmap_file(ctx: LsmContext) -> i32 {
     unsafe {
         let prot = ctx.arg::<u64>(1);
         if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
-            // RWX: comportamento inequívoco de staging de código.
-            if signal_enabled_and_not_agent() {
-                kill_current_process_bpf();
-                return -1;
+            let cur = current_exec_key();
+            let trusted = cur
+                .as_ref()
+                .map(|k| is_trusted_exec(k))
+                .unwrap_or(false);
+            if !trusted {
+                let deny = policy_bit(POLICY_KILL_RWX) && signal_enabled_and_not_agent();
+                if should_emit_throttled(LSM_EVENT_RWX) {
+                    let flag: u8 = u8::from(deny);
+                    let key = cur.unwrap_or(crate::maps::ExecKey {
+                        inode: 0, dev: 0, size: 0, mtime: 0,
+                    });
+                    emit_lsm_event_key(LSM_EVENT_RWX, &flag as *const u8, 1, key);
+                }
+                if deny {
+                    kill_current_process_bpf();
+                    return -1;
+                }
             }
         }
         if should_emit_throttled(LSM_EVENT_MMAP_FILE) {

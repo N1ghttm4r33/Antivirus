@@ -104,8 +104,13 @@ pub async fn hash_actor(
     mut rx: mpsc::Receiver<SignatureEvent>,
     tx: mpsc::Sender<ThreatEvent>,
     lief_tx: mpsc::Sender<ScanJob>,
+    trusted_exec: Option<
+        std::sync::Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, u8>>>,
+    >,
 ) -> anyhow::Result<()> {
     let seen_cache = DashSet::<[u8; 32]>::new();
+    // Paths já verificados como package-owned nesta sessão (evita re-verify).
+    let verified_paths = DashSet::<String>::new();
 
     while let Some(ev) = rx.recv().await {
         // Leitura do arquivo + hashes fora do executor assíncrono: feito inline,
@@ -116,10 +121,31 @@ pub async fn hash_actor(
         let pid = ev.pid;
         let uid = ev.uid;
         let exec_key = ev.exec_key;
+        let kind = ev.kind;
         let path = std::str::from_utf8(&ev_path)
             .unwrap_or("")
             .trim_end_matches('\0')
             .to_string();
+
+        // Alimenta o TRUSTED_EXEC no kernel: binários de pacote verificado
+        // (dpkg/pacman/rpm) ganham isenção nos hooks de RWX/memfd — os JITs
+        // legítimos (V8/Electron, JVM, Mesa/llvmpipe) nunca são punidos.
+        // Só em eventos de EXEC (kind=1), onde o exec_key é real; o evento de
+        // open (kind=2) não carrega contexto de execução.
+        if kind == 1 && exec_key.inode != 0 && !path.is_empty() {
+            if verified_paths.insert(path.clone()) {
+                if matches!(
+                    crate::system_legitimacy::verify(&path),
+                    crate::system_legitimacy::Legitimacy::OwnedIntact
+                        | crate::system_legitimacy::Legitimacy::Owned
+                ) {
+                    if let Some(t) = trusted_exec.as_ref() {
+                        let mut tmap = t.lock().await;
+                        let _ = tmap.insert(exec_key, 1u8, 0);
+                    }
+                }
+            }
+        }
 
         let read_result: Option<([u8; 32], [u8; 20], [u8; 16], u64)> =
             tokio::task::spawn_blocking(move || {
@@ -206,6 +232,7 @@ pub async fn lsm_reader(
     tx: mpsc::Sender<SignatureEvent>,
     event_tx: mpsc::Sender<ThreatEvent>,
     drop_counts: std::sync::Arc<Option<PerCpuArray<MapData, u64>>>,
+    allowlist: std::sync::Arc<crate::allowlist::Allowlist>,
 ) {
     use std::collections::HashMap;
     // Detecção de ransomware por rajada: conta operações de delete/rename
@@ -287,6 +314,51 @@ pub async fn lsm_reader(
                     );
                     try_send_threat(&event_tx, ThreatEvent::DevWriteBlocked { pid: ev.pid, uid: ev.uid });
                 }
+                b'R' => {
+                    // RWX de binário não-verificado (observado ou negado no
+                    // kernel conforme policy.kill_rwx; payload[0] = 1 se negado).
+                    METRICS.kernel_rwx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let denied = ev.payload_len >= 1 && ev.payload[0] == 1;
+                    let comm = std::str::from_utf8(&ev.comm).unwrap_or("?").trim_end_matches('\0');
+                    log::warn!(
+                        "⚡ RWX {}no processo {} (PID {}, UID={}) — binário não-verificado",
+                        if denied { "NEGADO " } else { "" },
+                        comm, ev.pid, ev.uid
+                    );
+                    try_send_threat(&event_tx, ThreatEvent::RwxAttempt {
+                        pid: ev.pid,
+                        uid: ev.uid,
+                        exec_key: ev.exec_key,
+                    });
+                }
+                b'F' => {
+                    // Execução via memfd (payload sem arquivo em disco).
+                    METRICS.kernel_memfd.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    try_send_threat(&event_tx, ThreatEvent::MemfdExec { pid: ev.pid, uid: ev.uid });
+                }
+                b'Q' => {
+                    // Tentativa de ptrace (T1055) observada.
+                    METRICS.kernel_ptrace.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    try_send_threat(&event_tx, ThreatEvent::PtraceObserved { pid: ev.pid, uid: ev.uid });
+                }
+                b'J' => {
+                    // Connect para porta típica de C2 (observado ou negado).
+                    METRICS.kernel_c2_ports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (src_ip, port) = if ev.payload_len >= 6 {
+                        (
+                            u32::from_ne_bytes(ev.payload[..4].try_into().unwrap_or([0; 4])),
+                            u16::from_be_bytes([ev.payload[4], ev.payload[5]]),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    try_send_threat(&event_tx, ThreatEvent::SuspiciousConnect {
+                        pid: ev.pid,
+                        uid: ev.uid,
+                        src_ip,
+                        port,
+                    });
+                }
                 b'X' => {
                     // Exec negada sincronamente (deny persistente de binário
                     // morto). Alimenta o detector de respawn (watchdog).
@@ -303,7 +375,7 @@ pub async fn lsm_reader(
                         .unwrap_or("")
                         .trim_end_matches('\0');
 
-                    if let Some(decision) = process_file_open_event(ev.pid, ev.uid, path) {
+                    if let Some(decision) = process_file_open_event(ev.pid, ev.uid, path, &allowlist) {
                         match decision {
                             FileAccessDecision::Allow => {
                                 try_send_sig(&tx, SignatureEvent {
@@ -315,6 +387,25 @@ pub async fn lsm_reader(
                                     exec_key: ev.exec_key,
                                 });
                                 METRICS.file_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            FileAccessDecision::AllowWatch { pid, .. } => {
+                                // Do PRÓPRIO dono, binário ainda não-verificado:
+                                // permite o acesso (fluxo de hashing normal) e pontua
+                                // suave (+5) p/ o decision_engine pesar comportamento.
+                                try_send_sig(&tx, SignatureEvent {
+                                    pid: ev.pid,
+                                    uid: ev.uid,
+                                    path_hash: hash.into(),
+                                    path: ev.payload,
+                                    kind: ev.kind,
+                                    exec_key: ev.exec_key,
+                                });
+                                METRICS.file_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                try_send_threat(&event_tx, ThreatEvent::FileAccess {
+                                    pid,
+                                    uid: ev.uid,
+                                    path_hash: hash.into(),
+                                });
                             }
                             FileAccessDecision::Block { pid, category, path } => {
                                 log::warn!("🚨 ACESSO BLOQUEADO: PID {} (UID={}) tentou acessar {} em {}", pid, ev.uid, category.as_str(), path);

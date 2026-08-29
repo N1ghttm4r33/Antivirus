@@ -1,0 +1,28 @@
+# Exemplo de configuração do agente. Copie para config.toml e passe com
+# --config config.toml. Todos os campos têm default; o arquivo é opcional.
+
+iface = "wlp3s0"
+
+# ---------------------------------------------------------------------------
+# Enforcement síncrono no kernel (LSM hooks)
+# ---------------------------------------------------------------------------
+# O `features.bpf_signal` é a CAPACIDADE geral de containment (kill/deny no
+# kernel, incl. o anti-respawn do decision_engine). Ele NÃO ativa heurística
+# nenhuma: cada heurística é gated por um flag individual em [policy].
+[features]
+bpf_signal = true        # capacidade de containment (default true)
+block_dev_write = true   # anti-wipe: nega escrita em block device (dd/wipefs)
+
+# Heurísticas de enforcement — TODAS default OFF (= observar e reportar).
+# Armadas, cada uma pode negar/kill no kernel e QUEBRAR software legítimo:
+# - kill_rwx: RWX é usado por JITs legítimos (V8/Electron, JVM, Mesa/llvmpipe)
+# - kill_memfd: memfd+fexecve é usado por lançadores legítimos (Firefox etc.)
+# - kill_ptrace: quebra debuggers/profilers
+# - kill_c2_ports: 4444/1337/8888/1234/5555 têm usos legítimos
+# - kill_all: modo agressivo (lab/CTF) — liga todas de uma vez
+[policy]
+kill_rwx = false
+kill_memfd = false
+kill_ptrace = false
+kill_c2_ports = false
+kill_all = false

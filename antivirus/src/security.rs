@@ -26,6 +26,14 @@ pub struct Metrics {
     pub kernel_exec_denied: AtomicU64,
     /// Respawn de binário morto detectado (watchdog).
     pub respawn_events: AtomicU64,
+    /// mmap/mprotect RWX de binário não-verificado (observado ou negado).
+    pub kernel_rwx: AtomicU64,
+    /// Execs via memfd observadas (T1651).
+    pub kernel_memfd: AtomicU64,
+    /// Tentativas de ptrace observadas (T1055).
+    pub kernel_ptrace: AtomicU64,
+    /// Connects para portas de C2 observados.
+    pub kernel_c2_ports: AtomicU64,
 }
 
 pub static METRICS: Metrics = Metrics {
@@ -46,6 +54,10 @@ pub static METRICS: Metrics = Metrics {
     kernel_dev_blocks: AtomicU64::new(0),
     kernel_exec_denied: AtomicU64::new(0),
     respawn_events: AtomicU64::new(0),
+    kernel_rwx: AtomicU64::new(0),
+    kernel_memfd: AtomicU64::new(0),
+    kernel_ptrace: AtomicU64::new(0),
+    kernel_c2_ports: AtomicU64::new(0),
 };
 
 /// Configura o ambiente do Cgroups v2 no boot do agente

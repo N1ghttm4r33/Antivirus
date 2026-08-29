@@ -84,19 +84,41 @@ impl Default for YaraConfig {
     }
 }
 
-/// Política de falha dos hooks LSM. Define se, quando a checagem de um hook
-/// não consegue ler os dados do kernel (ex.: `bpf_probe_read_kernel` falha),
-/// o kernel deve bloquear (`deny_on_error = true`, fail-closed) ou deixar
-/// passar (`deny_on_error = false`, fail-open).
+/// Política de falha dos hooks LSM e das heurísticas de enforcement síncrono.
+///
+/// `deny_on_error`: quando a checagem de um hook não consegue ler os dados do
+/// kernel (ex.: `bpf_probe_read_kernel` falha), o kernel deve bloquear
+/// (`true`, fail-closed) ou deixar passar (`false`, fail-open).
+///
+/// Os flags `kill_*` autorizam UMA heurística específica de bloqueio/kill
+/// síncrono no kernel. Todos default OFF (= observar e reportar evento ao
+/// userspace), porque cada uma quebra software legítimo quando armada:
+/// - `kill_rwx`: RWX é usado por JITs legítimos (V8/Electron, JVM, Mesa/llvmpipe).
+/// - `kill_memfd`: memfd+fexecve é usado por lançadores legítimos (ex. Firefox).
+/// - `kill_ptrace`: quebra debuggers/profilers legítimos.
+/// - `kill_c2_ports`: portas 4444/1337/8888/1234/5555 têm usos legítimos.
+/// - `kill_all`: modo agressivo (lab/CTF) — liga todos de uma vez.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
     pub deny_on_error: bool,
+    pub kill_rwx: bool,
+    pub kill_memfd: bool,
+    pub kill_ptrace: bool,
+    pub kill_c2_ports: bool,
+    pub kill_all: bool,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self { deny_on_error: false }
+        Self {
+            deny_on_error: false,
+            kill_rwx: false,
+            kill_memfd: false,
+            kill_ptrace: false,
+            kill_c2_ports: false,
+            kill_all: false,
+        }
     }
 }
 
@@ -154,9 +176,9 @@ impl Default for FeatureConfig {
     fn default() -> Self {
         Self {
             ja3: true,
-            upx_unpack: false,
-            bpf_signal: false,
-            block_dev_write: false,
+            upx_unpack: true,
+            bpf_signal: true,
+            block_dev_write: true,
             yara_lazy: true,
             dns_pointer_compression: true,
         }

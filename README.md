@@ -11,8 +11,9 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │    (BTF)               socket_*, inode_*, task_kill, bpf, ...       │
 │  2 tracepoints       → sys_enter_execve, sched_process_exit         │
 │  Rings: NET_EVENTS (16MB) · LSM_EVENTS (16MB) · DROP_COUNTS (per-CPU)│
-│  Maps:  AGENT_PID (self-defense) · SIGNAL_ENABLED · BLOCKLIST        │
-│         FLOW_BLOCK · EXEC_DECISION_MAP                              │
+│  Maps:  AGENT_PID (self-defense) · SIGNAL_ENABLED (capacidade)       │
+│         POLICY_FLAGS (heurísticas) · TRUSTED_EXEC (isenção JIT)      │
+│         BLOCKLIST · FLOW_BLOCK · EXEC_DECISION_MAP                   │
 └──────────────────────────────┬──────────────────────────────────────┘
                                │ ringbuf (mmap)
 ┌────────────────────────── USERSPACE (tokio) ────────────────────────┐
@@ -20,7 +21,9 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │ lsm_reader ──► hash_actor (ClamAV .hdb/.mdb/.hsb)            ├─► decision_engine
 │                  elif_actor (certificados CSCB)              │        │
 │                  yara_actor (YARA-X, on-demand) ─────────────┘   blocklist_actor
-│ threat_engine (scoring) · posture_scanner · binary_analysis      (Bloom no kernel)
+│ identity_protector + reputation (confiança dinâmica,             (Bloom no kernel)
+│   TRUSTED_EXEC p/ isenção de JIT) · threat_engine (scoring)      │
+│ posture_scanner · binary_analysis                                │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -30,7 +33,7 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 |---|---|---|
 | `antivirus-ebpf` | Kernel (eBPF) | `xdp_firewall`, 24 hooks LSM (BTF), tracepoints de exec/saída de processo, maps e rings. |
 | `antivirus` | Userspace | Carrega o eBPF e roda os actors: leitores de ring, scan engine, hash/YARA/ELiF, decision engine, blocklist, postura. |
-| `antivirus-common` | Compartilhado | Structs compartilhados (LsmEventBin, NetEvent, FlowKey, bindings). |
+| `antivirus-common` | Compartilhado | Structs compartilhados (LsmEventBin, NetEvent, FlowKey, bindings) e constantes de política (`POLICY_KILL_*`). |
 
 ## 🔍 Detecção
 - **Rede (XDP + ring NET):** bloqueio de IP via BloomFilter (AbuseIPDB), reputação de IP (variância de TTL, bursts, port scan), bloqueio fino por fluxo (`FLOW_BLOCK`), detecção de DNS malicioso (URLhaus → BloomFilter), fingerprint TLS **JA3** para C2.
@@ -38,21 +41,60 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 - **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
 - **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
 - **Postura:** varredura periódica (5 min) de unidades systemd suspeitas, cron, lockdown de kernel, com severidades CRITICAL/WARNING/INFO.
-- **Resposta:** `decision_engine` decide `BlockIP` / `KillProcess`, persiste decisões em disco e as restaura no boot; `bpf_send_signal` opcional para containment no kernel.
+- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus) e **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint). Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
+- **Resposta:** `decision_engine` decide `BlockIP` / `BlockFlow` / `KillProcess` / `DenyExec`, persiste decisões em disco (`/var/lib/antivirus/decisions.log`, diretório criado no boot) e as restaura no boot — denies restaurados recebem TTL reduzido de 1h para evitar ban permanente por falso positivo; `bpf_send_signal` é a capacidade de containment no kernel (ver seção abaixo).
 - **Self-defense:** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus.
 
 ## ⚡ Resposta no kernel (síncrona, sem round-trip)
 
-Ações aplicadas **dentro do hook eBPF**, antes do dano — o userspace só recebe o alerta/auditoria:
+O enforcement síncrono é organizado em **três camadas separadas**:
 
-- **Anti-wipe (MEMZ-like):** com `features.block_dev_write = true` na config, o hook `file_open` nega com `-EACCES` qualquer open-para-escrita em **block device** (`dd of=/dev/sda`, `wipefs`, overwrite de MBR). *Fail-open:* default `false` (quebra ferramentas legítimas de disco quando armada) e sempre permite o próprio agente.
-- **Quarentena de binário morto (anti-respawn):** quando o `decision_engine` mata um processo, o binário dele entra em `EXEC_DECISION_MAP` com `verdict=deny` (24h, persistido em disco). Qualquer respawn morre **no kernel** em `bprm_check_security` — sem corrida.
+1. **CAPACIDADE — `features.bpf_signal`** (default `true`): habilita o helper `bpf_send_signal`/retornos de deny no kernel. **Sozinha não ativa heurística nenhuma** — é só o interruptor geral do containment (inclui o anti-respawn por `EXEC_DECISION_MAP`, que é decisão *informada* do userspace).
+2. **POLÍTICA — seção `[policy]` da config → map `POLICY_FLAGS`**: cada heurística de enforcement tem um bit individual. **Todas default OFF** (= observar e **emitir evento** ao userspace). O `kill_all` liga todas de uma vez para lab/CTF e o agente loga um warning explícito ao armar.
+3. **DECISÃO INFORMADA — `TRUSTED_EXEC` + threat_engine**: o `hash_actor` alimenta o map `TRUSTED_EXEC` (ExecKey → confiável) com binários de pacote verificado (dpkg/pacman/rpm íntegros). Os hooks de RWX consultam esse mapa: **JITs legítimos (V8/Electron, JVM, Mesa/llvmpipe) nunca são punidos**. Binários não-verificados geram `RwxAttempt`/`MemfdExec` e o threat_engine pontua com contexto — kill/deny só com evidência acumulada (o deny entra no `EXEC_DECISION_MAP` e o respawn morre no kernel: *analisa agora, executa a sentença na próxima execução*).
+
+Heurísticas gated pela política (todas reportam antes de agir; o kill **nunca** é silencioso):
+
+- **RWX (`mmap_file`/`file_mprotect`):** RWX de binário **não-verificado** é observado (evento `R` com exec_key e flag de negação). Só nega/kill com `policy.kill_rwx = true` — e **mesmo armado, binário em `TRUSTED_EXEC` passa sempre**. *Por isso o default importa:* RWX é o mecanismo de todo JIT legítimo; com a heurística cega armada, Firefox/Stremio/ZapZap/Bruno/terminais GPU/JVM eram mortos silenciosamente pelo llvmpipe/SwiftShader.
+- **memfd exec (`bprm_check_security`):** execução via memfd+fexecve é sempre reportada (evento `F`, T1651); só nega com `policy.kill_memfd = true`. Tooling legítimo (containers, process-substitution, lançadores como o Firefox) é afetado quando armada.
+- **ptrace (`ptrace_access_check`):** tentativas de não-root são reportadas (evento `Q`, T1055); só nega com `policy.kill_ptrace = true` (quebra debuggers/profilers quando armada).
+- **Portas C2 (`socket_connect`):** connects para 4444/1337/4445/8888/1234/5555 são reportados (evento `J` com IP+porta); só negam com `policy.kill_c2_ports = true` (portas têm usos legítimos — adb 5555, jupyter 8888).
+- **Anti-wipe (MEMZ-like):** com `features.block_dev_write = true`, o hook `file_open` nega com `-EACCES` qualquer open-para-escrita em **block device** (`dd of=/dev/sda`, `wipefs`). Mantida sempre disponível por ser específica demais para gerar falso positivo em uso normal (ferramentas de disco legítimas são impactadas; avalie antes de armar).
+- **Quarentena de binário morto (anti-respawn):** quando o `decision_engine` mata um processo, o binário dele entra em `EXEC_DECISION_MAP` com `verdict=deny` (24h, persistido em disco). Qualquer respawn morre **no kernel** em `bprm_check_security` — sem corrida. Essa é a "decisão informada" e **não** depende dos flags `[policy]` (depende apenas de `bpf_signal`).
 - **Watchdog:** se o binário morto tentar renascer ≥2× (eventos `ExecDenied`), o engine escala: mata o **pai** no `PROCESS_TREE`, coloca o binário do pai em deny persistente e emite `🚨 WATCHDOG DETECTADO` — cortando o loop de respawn na origem.
-- Métricas correspondentes na linha de métricas: `kernel_dev_blocks`, `kernel_exec_denied`, `respawn_events`.
+- Métricas correspondentes na linha de métricas: `kernel_dev_blocks`, `kernel_exec_denied`, `respawn_events`, `kernel_rwx`, `kernel_memfd`, `kernel_ptrace`, `kernel_c2_ports`.
+
+Exemplo de config — modo padrão recomendado (observar; containment por decisão ativo):
+
+```toml
+[features]
+bpf_signal = true
+block_dev_write = true
+
+[policy]            # tudo OFF = apenas observar e reportar
+kill_rwx = false
+kill_memfd = false
+kill_ptrace = false
+kill_c2_ports = false
+kill_all = false
+```
+
+Modo agressivo (lab/CTF, quebra JIT desktop conscientemente):
+
+```toml
+[features]
+bpf_signal = true
+block_dev_write = true
+
+[policy]
+kill_all = true     # liga todas as heurísticas de uma vez
+```
+
+Veja `config.toml.example` para a referência completa de campos.
 
 ## 📊 Observabilidade
 
-- Linha única de métricas a cada 10s: `Metrics: net_events=… file_events=… ring_drops_* kernel_dev_blocks=… respawn_events=…`
+- Linha única de métricas a cada 10s: `Metrics: net_events=… file_events=… ring_drops_* kernel_dev_blocks=… respawn_events=… kernel_rwx=… kernel_memfd=… kernel_ptrace=… kernel_c2_ports=…`
 - Watchdog dos leitores de ring: snapshot mmap (`ring_diag`) detecta anel cheio com cabeça `BUSY` e alerta `STUCK` antes de perda de eventos.
 - Diagnóstico detalhado de ring (`*_RING_DIAG`, `*_READER_DIAG`) e log de boot em nível `debug` — ative com `RUST_LOG=debug`.
 

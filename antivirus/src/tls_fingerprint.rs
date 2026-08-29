@@ -116,8 +116,12 @@ fn parse_client_hello_body(body: &[u8], record_version: u16) -> Option<ParsedHan
         q += 4 + elen;
     }
 
+    // JA3 canônico usa a versão anunciada no corpo do ClientHello (ex.: 0x0303),
+    // não a do record (frequentemente 0x0301 por compatibilidade de handshake).
+    // Fallback para a versão do record se o corpo estiver truncado (captura 256B).
+    let version = u16be(body, 0).unwrap_or(record_version);
     Some(ParsedHandshake {
-        version: record_version,
+        version,
         ciphers,
         ext_types,
         supported_groups: groups,
@@ -166,7 +170,7 @@ fn join_u8(vals: &[u8]) -> String {
 }
 
 /// Compõe a string canônica JA3.
-pub fn ja3_string(h: &ParsedHandshake) -> String {
+fn ja3_string(h: &ParsedHandshake) -> String {
     format!(
         "{},{},{},{},{}",
         h.version,
@@ -279,8 +283,8 @@ mod tests {
         assert_eq!(info.version, 0x0303);
         assert_eq!(
             info.ja3,
-            "771,4865-47,,,,",
-            "sem extensões/grupos/formatos"
+            "771,4865-47,,,",
+            "sem extensões/grupos/formatos (5 campos: v,c,ext,grupos,formatos)"
         );
         assert_eq!(ja3_md5(&info.ja3).len(), 32);
     }

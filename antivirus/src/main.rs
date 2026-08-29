@@ -6,6 +6,7 @@ mod config;
 mod decision_engine;
 mod scan_engine;
 mod identity_protector;
+mod reputation;
 mod networking;
 mod posture_scanner;
 mod runtime;
@@ -152,12 +153,42 @@ async fn main() -> anyhow::Result<()> {
     agent_pid_map.set(0, agent_pid, 0)?;
     info!("Self-Defense ativado. PID do agente protegido: {}", agent_pid);
 
-    // Habilita bpf_send_signal no kernel conforme a config.
+    // Habilita bpf_send_signal no kernel conforme a config. É a CAPACIDADE
+    // geral de containment: sem ela, nenhuma heurística nega/kill no kernel.
     let mut signal_map: aya::maps::Array<_, u32> =
         aya::maps::Array::try_from(ebpf.map_mut("SIGNAL_ENABLED").context("map SIGNAL_ENABLED ausente")?)?;
     signal_map.set(0, u32::from(cfg.features.bpf_signal), 0)?;
     if cfg.features.bpf_signal {
-        info!("bpf_send_signal habilitado (resposta de containment no kernel)");
+        info!("bpf_send_signal habilitado (capacidade de containment no kernel)");
+    }
+
+    // Máscara de POLÍTICA: cada heurística de enforcement é gated por um bit
+    // individual (default = observar e reportar). O kill_all liga todas de uma
+    // vez (modo lab/CTF). Os bits só surtem efeito com bpf_signal=true.
+    let policy_mask = if cfg.policy.kill_all {
+        antivirus_common::POLICY_KILL_ALL
+    } else {
+        let mut m = 0u32;
+        if cfg.policy.kill_rwx { m |= antivirus_common::POLICY_KILL_RWX; }
+        if cfg.policy.kill_memfd { m |= antivirus_common::POLICY_KILL_MEMFD; }
+        if cfg.policy.kill_ptrace { m |= antivirus_common::POLICY_KILL_PTRACE; }
+        if cfg.policy.kill_c2_ports { m |= antivirus_common::POLICY_KILL_C2_PORTS; }
+        m
+    };
+    {
+        let mut pf: aya::maps::Array<_, u32> = aya::maps::Array::try_from(
+            ebpf.map_mut("POLICY_FLAGS").context("map POLICY_FLAGS ausente")?,
+        )?;
+        pf.set(0, policy_mask, 0)?;
+    }
+    if policy_mask != 0 {
+        warn!(
+            "POLICY: enforcement síncrono PARCIALMENTE armado (mask={policy_mask:#x}). \
+             Heurísticas ativas podem negar/kill no kernel e quebrar software legítimo \
+             (JIT/memfd/ptrace/portas). Use apenas em ambiente controlado."
+        );
+    } else {
+        info!("POLICY: modo observação (nenhuma heurística nega no kernel; eventos reportados)");
     }
 
     // Política anti-wipe: bloqueio SÍNCRONO no kernel de escrita em block
@@ -277,6 +308,16 @@ async fn main() -> anyhow::Result<()> {
     let exec_decision_map: aya::maps::HashMap<_, ExecKey, ExecDecision> = aya::maps::HashMap::try_from(exec_events)?;
     let exec_decision_map = Arc::new(tokio::sync::Mutex::new(exec_decision_map));
 
+    // Mapa de binários confiáveis (ExecKey -> 1) para isenção de RWX/memfd no
+    // kernel. Opcional: sem o map no ELF, a isenção fica desativada.
+    let trusted_exec: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, u8>>>> =
+        ebpf.take_map("TRUSTED_EXEC")
+            .and_then(|m| aya::maps::HashMap::try_from(m).ok())
+            .map(|m| Arc::new(tokio::sync::Mutex::new(m)));
+    if trusted_exec.is_none() {
+        warn!("map TRUSTED_EXEC ausente; isenção de RWX p/ binários de pacote desativada");
+    }
+
     // PerCPU counters de descarte em RingBuffers (0=NET,1=LSM,2=exec,3=tp fallback).
     let drop_counts_map: Option<aya::maps::PerCpuArray<MapData, u64>> =
         ebpf.take_map("DROP_COUNTS").and_then(|m| aya::maps::PerCpuArray::try_from(m).ok());
@@ -287,6 +328,7 @@ async fn main() -> anyhow::Result<()> {
     let drop_counts_arc = Arc::new(drop_counts_map);
 
     // Restaura decisões (deny/allow/blocklist) persistidas do boot anterior.
+    decision_engine::ensure_decisions_dir();
     match decision_engine_restore(&exec_decision_map, &block_tx).await {
         Ok(n) if n > 0 => info!("{n} decisões restauradas do boot anterior"),
         Ok(_) => {}
@@ -357,8 +399,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(blocklist_actor(blocklist, flow_block_map, block_rx));
         tokio::spawn(net_reader(net_ring, net_tx.clone(), url_bloom, drop_counts_arc.clone()));
         tokio::spawn(net_scan_actor(hyperscan_engine, net_rx, event_tx.clone()));
-        tokio::spawn(lsm_reader(lsm_ring, lsm_tx.clone(), event_tx.clone(), drop_counts_arc.clone()));
-        tokio::spawn(hash_actor(db, lsm_rx, event_tx.clone(), elif_tx.clone()));
+        tokio::spawn(lsm_reader(lsm_ring, lsm_tx.clone(), event_tx.clone(), drop_counts_arc.clone(), allowlist.clone()));
+        tokio::spawn(hash_actor(db, lsm_rx, event_tx.clone(), elif_tx.clone(), trusted_exec.clone()));
         tokio::spawn(elif_actor(elif_rx, event_tx.clone(), blocked_certs));
         if cfg_yara.enabled {
             local.spawn_local(async move {
@@ -462,7 +504,7 @@ async fn main() -> anyhow::Result<()> {
                 METRICS.ring_drops_exec.store(rdrops_exec, Ordering::Relaxed);
 
                 info!(
-                    "Metrics: net_events={} hyperscan_events={} yara_events={} block_ip={} kill_proc={} chan_blocked={} chan_dropped={} file_events={} hash_events={} elif_events={} elif_latency_ns={} ring_drops_net={} ring_drops_lsm={} ring_drops_exec={} kernel_dev_blocks={} kernel_exec_denied={} respawn_events={}",
+                    "Metrics: net_events={} hyperscan_events={} yara_events={} block_ip={} kill_proc={} chan_blocked={} chan_dropped={} file_events={} hash_events={} elif_events={} elif_latency_ns={} ring_drops_net={} ring_drops_lsm={} ring_drops_exec={} kernel_dev_blocks={} kernel_exec_denied={} respawn_events={} kernel_rwx={} kernel_memfd={} kernel_ptrace={} kernel_c2_ports={}",
                     METRICS.net_events.load(Ordering::Relaxed),
                     METRICS.hyperscan_events.load(Ordering::Relaxed),
                     METRICS.yara_events.load(Ordering::Relaxed),
@@ -480,6 +522,10 @@ async fn main() -> anyhow::Result<()> {
                     METRICS.kernel_dev_blocks.load(Ordering::Relaxed),
                     METRICS.kernel_exec_denied.load(Ordering::Relaxed),
                     METRICS.respawn_events.load(Ordering::Relaxed),
+                    METRICS.kernel_rwx.load(Ordering::Relaxed),
+                    METRICS.kernel_memfd.load(Ordering::Relaxed),
+                    METRICS.kernel_ptrace.load(Ordering::Relaxed),
+                    METRICS.kernel_c2_ports.load(Ordering::Relaxed),
                 );
 
                 print_memory_usage();

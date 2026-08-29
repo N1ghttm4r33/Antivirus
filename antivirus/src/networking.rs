@@ -52,10 +52,12 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<String> {
 
     let mut i = 12;
     let mut domain = String::new();
+    let mut terminated = false;
 
     while i < payload.len() {
         let len = payload[i] as usize;
         if len == 0 {
+            terminated = true;
             break;
         }
         if len >= 64 || i + 1 + len > payload.len() {
@@ -71,7 +73,9 @@ pub fn parse_dns_query(payload: &[u8]) -> Option<String> {
         i += 1 + len;
     }
 
-    if domain.is_empty() { None } else { Some(domain) }
+    // Domínio truncado (payload acabou antes do terminador 0x00) é descartado:
+    // um prefixo parcial pode gerar match falso no BloomFilter de domínios.
+    if !terminated || domain.is_empty() { None } else { Some(domain) }
 }
 
 #[cfg(test)]

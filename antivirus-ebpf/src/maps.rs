@@ -32,6 +32,14 @@ pub const LSM_EVENT_PROCESS_EXIT: u8 = b'z';
 pub const LSM_EVENT_DEV_WRITE: u8 = b'W';
 /// Exec negada sincronamente pelo kernel via EXEC_DECISION_MAP (respawn).
 pub const LSM_EVENT_EXEC_DENIED: u8 = b'X';
+/// mmap/mprotect RWX observado (binário não-verificado; staging de código).
+pub const LSM_EVENT_RWX: u8 = b'R';
+/// Execução via memfd_create+fexecve observada (payload sem arquivo em disco).
+pub const LSM_EVENT_MEMFD_EXEC: u8 = b'F';
+/// Tentativa de ptrace sobre processo alheio (anti-injeção) observada.
+pub const LSM_EVENT_PTRACE_BLOCK: u8 = b'Q';
+/// Connect para porta tipicamente associada a C2 (observado).
+pub const LSM_EVENT_SUSPICIOUS_CONNECT: u8 = b'J';
 
 // Constantes de eventos de rede
 pub const REASON_PORT_SCAN: u8 = 1;
@@ -118,9 +126,41 @@ pub static mut AGENT_PID: Array<u32> = Array::with_max_entries(1, 0);
 pub static mut DEV_WRITE_BLOCK: Array<u32> = Array::with_max_entries(1, 0);
 
 /// Flag (0/1) que habilita o `bpf_send_signal` no kernel. Definida pelo
-/// userspace conforme `features.bpf_signal` da config; default desligado.
+/// userspace conforme `features.bpf_signal` da config. Hoje funciona como
+/// CAPACIDADE (autoriza kills heurísticos gated pelos bits de POLICY_FLAGS).
 #[map(name = "SIGNAL_ENABLED")]
 pub static mut SIGNAL_ENABLED: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Máscara de bits de POLÍTICA de enforcement síncrono (ver
+/// `antivirus_common::POLICY_KILL_*`). Cada bit autoriza UMA heurística;
+/// sem o bit correspondente, o hook apenas observa/emite evento. Escrita
+/// pelo userspace conforme a seção `[policy]` da config.
+#[map(name = "POLICY_FLAGS")]
+pub static mut POLICY_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Consulta um bit específico da máscara de política. Fail-open: mapa
+/// indisponível = política desarmada (apenas observar).
+#[inline(always)]
+pub fn policy_bit(bit: u32) -> bool {
+    unsafe {
+        match POLICY_FLAGS.get(0) {
+            Some(f) => (*f & bit) != 0,
+            None => false,
+        }
+    }
+}
+
+/// Binários confiáveis (ExecKey -> 1). Alimentado pelo userspace quando o
+/// binário é verificado (pacote-owned íntegro / allowlist). O hook RWX
+/// consulta este mapa para NUNCA punir JITs legítimos (V8, JVM, Mesa).
+#[map(name = "TRUSTED_EXEC")]
+pub static mut TRUSTED_EXEC: LruHashMap<ExecKey, u8> =
+    LruHashMap::with_max_entries(16384, 0);
+
+#[inline(always)]
+pub fn is_trusted_exec(key: &ExecKey) -> bool {
+    unsafe { TRUSTED_EXEC.get(key).map(|v| *v != 0).unwrap_or(false) }
+}
 
 /// Contadores de descarte por RingBuf (per-CPU):
 /// 0 = NET_EVENTS, 1 = LSM_EVENTS, 2 = tracepoints.

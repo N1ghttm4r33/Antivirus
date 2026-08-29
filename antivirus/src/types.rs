@@ -169,6 +169,33 @@ pub enum ThreatEvent {
         pid: u32,
         uid: u32,
     },
+    /// mmap/mprotect RWX de binário NÃO-verificado observado no kernel.
+    /// Com `policy.kill_rwx` desarmado (default) é apenas observação; com
+    /// armado, o evento chega junto da ação. Pode indicar staging de código
+    /// (T1620) — JITs legítimos ficam em TRUSTED_EXEC e não geram evento.
+    RwxAttempt {
+        pid: u32,
+        uid: u32,
+        exec_key: ExecKey,
+    },
+    /// Execução via memfd_create+fexecve (payload sem arquivo em disco, T1651).
+    /// Usada por tooling legítimo também; alimenta correlação no engine.
+    MemfdExec {
+        pid: u32,
+        uid: u32,
+    },
+    /// Tentativa de ptrace (anti-injeção T1055) observada sobre não-root.
+    PtraceObserved {
+        pid: u32,
+        uid: u32,
+    },
+    /// Connect para porta tipicamente associada a C2 (T1071/T1043).
+    SuspiciousConnect {
+        pid: u32,
+        uid: u32,
+        src_ip: u32,
+        port: u16,
+    },
 }
 
 impl ThreatEvent {
@@ -182,7 +209,11 @@ impl ThreatEvent {
             | ThreatEvent::CertificateBlacklisted { pid, .. }
             | ThreatEvent::RansomwareBehavior { pid, .. }
             | ThreatEvent::ExecDenied { pid, .. }
-            | ThreatEvent::DevWriteBlocked { pid, .. } => Some(*pid),
+            | ThreatEvent::DevWriteBlocked { pid, .. }
+            | ThreatEvent::RwxAttempt { pid, .. }
+            | ThreatEvent::MemfdExec { pid, .. }
+            | ThreatEvent::PtraceObserved { pid, .. }
+            | ThreatEvent::SuspiciousConnect { pid, .. } => Some(*pid),
             ThreatEvent::ElifBinary { scan_job, .. } => Some(scan_job.pid),
             ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| *v),
             ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| *v),
