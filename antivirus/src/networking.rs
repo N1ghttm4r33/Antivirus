@@ -46,6 +46,11 @@ pub struct LsmEventBin {
     pub payload: [u8; 256],
     pub kind: u8,
     pub exec_key: crate::ExecKey,
+    // ---- espelho dos campos aditivos do kernel (híbrido) ----
+    // Layout deve bater byte a byte com `antivirus-ebpf/src/maps.rs::LsmEvent`.
+    pub start_boottime: u64,
+    pub ns_id: u32,
+    pub _pad: u32,
 }
 
 pub fn parse_dns_query(payload: &[u8]) -> Option<String> {

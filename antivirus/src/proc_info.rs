@@ -17,8 +17,10 @@ pub struct ProcEntry {
     pub start_boottime: u64,
 }
 
-/// pid -> boottime da última identidade observada (base p/ anti-reciclagem).
-static KNOWN: Lazy<DashMap<u32, u64>> = Lazy::new(DashMap::new);
+/// pid -> identidade composta observada (base p/ anti-reciclagem e
+/// desambiguação de namespace). A chave guarda (start_boottime, pid_ns_inum)
+/// da última encarnação vista; PID reciclado OU namespace diferente não bate.
+static KNOWN: Lazy<DashMap<u32, ProcessKey>> = Lazy::new(DashMap::new);
 
 fn clk_tck() -> f64 {
     // _SC_CLK_TCK é estável no host (tipicamente 100).
@@ -70,15 +72,41 @@ pub fn current(pid: u32) -> Option<ProcMeta> {
     })
 }
 
-/// Observa o processo (cacheia a identidade) e devolve o boottime cacheado.
-/// Chamado no primeiro contato com o PID (hot-path: 1 lookup no DashMap).
-pub fn observe(pid: u32) -> u64 {
-    if let Some(b) = KNOWN.get(&pid) {
-        return *b;
+/// Observa o processo (cacheia a identidade composta) e devolve a chave
+/// cacheada. Chamado no primeiro contato com o PID (hot-path: 1 lookup).
+pub fn observe(pid: u32) -> ProcessKey {
+    if let Some(k) = KNOWN.get(&pid) {
+        return *k;
     }
-    let bt = current(pid).map(|m| m.start_boottime).unwrap_or(0);
-    KNOWN.insert(pid, bt);
-    bt
+    let key = identity(pid).unwrap_or_else(|| ProcessKey {
+        pid,
+        start_boottime: 0,
+        pid_ns_inum: 0,
+        _pad: 0,
+    });
+    KNOWN.insert(pid, key);
+    key
+}
+
+/// Constrói a identidade do processo a partir do evento do kernel (híbrido).
+/// Prefere os campos capturados no eBPF (start_boottime, ns_id) — custo zero,
+/// sem procfs. Se o kernel não os capturou (0), cai para procfs. Nunca falha:
+/// devolve uma chave com pid (best-effort) se nada mais estiver disponível.
+pub fn key_from_event(pid: u32, start_boottime: u64, ns_id: u32) -> ProcessKey {
+    if start_boottime != 0 || ns_id != 0 {
+        return ProcessKey {
+            pid,
+            start_boottime,
+            pid_ns_inum: ns_id,
+            _pad: 0,
+        };
+    }
+    identity(pid).unwrap_or(ProcessKey {
+        pid,
+        start_boottime: 0,
+        pid_ns_inum: 0,
+        _pad: 0,
+    })
 }
 
 /// Identidade completa (para schemas futuros / correlação entre boots).
@@ -92,13 +120,14 @@ pub fn identity(pid: u32) -> Option<ProcessKey> {
     })
 }
 
-/// `true` se o PID ainda é a MESMA encarnação observada (não foi reciclado).
+/// `true` se o PID ainda é a MESMA encarnação observada (não foi reciclado
+/// nem está em namespace divergente).
 pub fn still_same(pid: u32) -> bool {
     let Some(expected) = KNOWN.get(&pid).map(|v| *v) else {
         return true; // nunca observado: sem base para comparar
     };
     match current(pid) {
-        Some(m) => m.start_boottime == expected,
+        Some(m) => m.start_boottime == expected.start_boottime && m.pid_ns_inum == expected.pid_ns_inum,
         None => false, // morreu
     }
 }

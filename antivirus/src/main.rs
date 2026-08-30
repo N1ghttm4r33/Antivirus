@@ -69,11 +69,11 @@ use once_cell::sync::Lazy;
 
 use crate::types::ExecTrust;
 
-static IP_TO_PID: Lazy<DashMap<u32, u32>> = Lazy::new(|| {
+static IP_TO_PID: Lazy<DashMap<u32, antivirus_common::ProcessKey>> = Lazy::new(|| {
     DashMap::new()
 });
 
-static PROCESS_TREE: Lazy<DashMap<u32, u32>> = Lazy::new(|| {
+static PROCESS_TREE: Lazy<DashMap<antivirus_common::ProcessKey, antivirus_common::ProcessKey>> = Lazy::new(|| {
     DashMap::new()
 });
 
@@ -622,21 +622,21 @@ async fn main() -> anyhow::Result<()> {
                 let mut pruned_pids = 0;
 
                 // Limpa processos que já foram encerrados validando se o diretório existe
-                PROCESS_TREE.retain(|pid, _| {
-                    let exists = Path::new(&format!("/proc/{}", pid)).exists();
+                PROCESS_TREE.retain(|pk, _| {
+                    let exists = Path::new(&format!("/proc/{}", pk.pid)).exists();
                     if !exists { pruned_pids += 1; }
                     exists
                 });
-                // Observa as identidades (boottime) no mesmo ciclo do GC: a
+                // Observa as identidades (boottime/ns) no mesmo ciclo do GC: a
                 // base anti-reciclagem do proc_info::safe_kill fica atualizada
                 // também para processos que nunca geraram evento de exec.
-                for pid in PROCESS_TREE.iter().map(|kv| *kv.key()) {
-                    crate::proc_info::observe(pid);
+                for pk in PROCESS_TREE.iter().map(|kv| *kv.key()) {
+                    crate::proc_info::observe(pk.pid);
                 }
                 
                 // Limpa mapeamentos de IP de conexões de processos que já morreram
-                IP_TO_PID.retain(|_, pid| {
-                    Path::new(&format!("/proc/{}", pid)).exists()
+                IP_TO_PID.retain(|_, pk| {
+                    Path::new(&format!("/proc/{}", pk.pid)).exists()
                 });
 
                 debug!(

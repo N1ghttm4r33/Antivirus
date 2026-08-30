@@ -18,7 +18,7 @@ use crate::maps::LSM_EVENT_INODE_RENAME;
 use crate::maps::{PROT_WRITE, PROT_EXEC, FMODE_WRITE, S_IFBLK};
 use aya_ebpf::helpers::{bpf_get_current_uid_gid, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes, bpf_get_current_task};
 use aya_ebpf::helpers::bpf_d_path;
-use antivirus_common::bindings::{file, task_struct, linux_binprm, super_block, dentry, inode, mm_struct};
+use antivirus_common::bindings::{file, task_struct, linux_binprm, super_block, dentry, inode, mm_struct, nsproxy, pid_namespace};
 
 // Constantes
 const AF_INET: u16 = 2;
@@ -93,6 +93,35 @@ unsafe fn current_exec_key() -> Option<crate::maps::ExecKey> {
     })
 }
 
+/// Captura a identidade composta do processo ATUAL:
+/// - `start_boottime`: `task_struct.start_boottime` (kernel monotônico) —
+///   identifica a encarnação (PID é reciclado; a dupla desambigua).
+/// - `ns_id`: inode do pid namespace via
+///   `task->nsproxy->pid_ns_for_children->ns.inum` — desambigua PIDs entre
+///   containers (namespace confusion).
+/// Em falha de leitura retorna (0, 0); a ausência NÃO bloqueia (o userspace
+/// re-resolve via procfs quando necessário).
+#[inline(always)]
+pub unsafe fn current_process_identity() -> (u64, u32) {
+    let task = aya_ebpf::helpers::bpf_get_current_task() as *const task_struct;
+    if task.is_null() {
+        return (0, 0);
+    }
+    let start_boottime = bpf_probe_read_kernel(&(*task).start_boottime).unwrap_or(0);
+    let nsproxy_ptr: *mut nsproxy =
+        bpf_probe_read_kernel(&(*task).nsproxy).unwrap_or(core::ptr::null_mut());
+    if nsproxy_ptr.is_null() {
+        return (start_boottime, 0);
+    }
+    let pid_ns: *mut pid_namespace =
+        bpf_probe_read_kernel(&(*nsproxy_ptr).pid_ns_for_children).unwrap_or(core::ptr::null_mut());
+    if pid_ns.is_null() {
+        return (start_boottime, 0);
+    }
+    let inum = bpf_probe_read_kernel(&(*pid_ns).ns.inum).unwrap_or(0);
+    (start_boottime, inum)
+}
+
 #[repr(C)]
 pub struct sockaddr_in {
     pub sin_family: u16,
@@ -155,6 +184,9 @@ unsafe fn emit_lsm_event_key(event_type: u8, src: *const u8, max_len: usize, exe
     } else {
         0
     };
+    let (start_boottime, ns_id) = current_process_identity();
+    (*data).start_boottime = start_boottime;
+    (*data).ns_id = ns_id;
     (*data).uid = bpf_get_current_uid_gid() as u32;
     (*data).event_type = event_type;
     (*data).comm = aya_ebpf::helpers::bpf_get_current_comm().unwrap_or([0u8; 16]);

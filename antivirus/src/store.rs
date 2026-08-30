@@ -15,6 +15,12 @@ use crate::{BlockCmd, Decision, ExecKey};
 const TABLE_DECISIONS: TableDefinition<&str, &str> = TableDefinition::new("decisions");
 const TABLE_REPUTATION: TableDefinition<&str, &str> = TableDefinition::new("reputation");
 const TABLE_SESSIONS: TableDefinition<&str, &str> = TableDefinition::new("sessions");
+/// Estado duravel por processo, chaveado pela identidade COMPOSTA
+/// (ns, pid, start). Sobrevive a reboots: o pid é reciclado e o namespace pode
+/// ser refeito, mas a dupla (start_boottime, pid_ns_inum) identifica a mesma
+/// encarnação. Mantida como `&str` key (format determinístico) por consistência
+/// com as demais tabelas do banco.
+const TABLE_PROC_STATE: TableDefinition<&str, &str> = TableDefinition::new("proc_state");
 
 /// Dados serializaveis da reputacao de um binario.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -58,6 +64,36 @@ pub enum RestoreAction {
     BlockFlow { ip: u32, port: u16 },
 }
 
+/// Estado duravel de um processo, indexado pela identidade composta.
+/// Persistido por `save_proc_state` e lido em boot para correlação/auditoria
+/// de encarnações que sobrevivem a reciclagem de PID e reinício do agente.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProcStateData {
+    /// Identidade da encarnação capturada no kernel (ver `LsmEvent`).
+    pub start_boottime: u64,
+    /// Inode do pid namespace do processo.
+    pub pid_ns_inum: u32,
+    /// Caminho executável resolvido (quando disponível).
+    pub exe: String,
+    /// Última vez que o processo foi observado (epoch).
+    pub last_seen: i64,
+    /// Score agregado de ameaça no momento da persistência.
+    pub threat: f32,
+}
+
+impl Default for ProcStateData {
+    fn default() -> Self {
+        Self {
+            start_boottime: 0,
+            pid_ns_inum: 0,
+            exe: String::new(),
+            last_seen: 0,
+            threat: 0.0,
+        }
+    }
+}
+
 /// Handle para o banco duravel.
 pub struct Store {
     db: Arc<Database>,
@@ -75,6 +111,7 @@ impl Store {
         let _ = tx.open_table(TABLE_DECISIONS)?;
         let _ = tx.open_table(TABLE_REPUTATION)?;
         let _ = tx.open_table(TABLE_SESSIONS)?;
+        let _ = tx.open_table(TABLE_PROC_STATE)?;
         tx.commit()?;
 
         Ok(Self { db: Arc::new(db) })
@@ -223,6 +260,57 @@ impl Store {
         }
         Ok(results)
     }
+
+    // -------------------------------------------------------------------------
+    // Estado de processo (identidade composta → estado duravel)
+    // -------------------------------------------------------------------------
+
+    /// Persiste o estado de um processo, chaveado pela identidade composta.
+    /// Usado para lembrar encarnações entre reboots (PID reciclado ou
+    /// namespace refeito produzem chave diferente → não há confusão).
+    pub fn save_proc_state(
+        &self,
+        key: &antivirus_common::ProcessKey,
+        data: &ProcStateData,
+    ) -> anyhow::Result<()> {
+        let key_str = process_key_to_string(key);
+        let value = serde_json::to_string(data)?;
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(TABLE_PROC_STATE)?;
+            table.insert(key_str.as_str(), value.as_str())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Carrega todo o estado persistido de processos.
+    pub fn load_proc_states(&self) -> anyhow::Result<Vec<(antivirus_common::ProcessKey, ProcStateData)>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(TABLE_PROC_STATE)?;
+        let mut results = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            if let (Some(k), Ok(data)) =
+                (string_to_process_key(key.value()), serde_json::from_str::<ProcStateData>(value.value()))
+            {
+                results.push((k, data));
+            }
+        }
+        Ok(results)
+    }
+
+    /// Remove o estado persistido de uma encarnação (GC).
+    pub fn remove_proc_state(&self, key: &antivirus_common::ProcessKey) -> anyhow::Result<()> {
+        let key_str = process_key_to_string(key);
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(TABLE_PROC_STATE)?;
+            let _ = table.remove(key_str.as_str())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Serializa um `ExecKey` em string deterministica.
@@ -241,6 +329,25 @@ fn string_to_exec_key(s: &str) -> Option<ExecKey> {
         dev: parts[1].parse().ok()?,
         size: parts[2].parse().ok()?,
         mtime: parts[3].parse().ok()?,
+    })
+}
+
+/// Serializa uma `ProcessKey` em string deterministica para a TABLE_PROC_STATE.
+fn process_key_to_string(key: &antivirus_common::ProcessKey) -> String {
+    format!("proc:{}:{}:{}", key.pid, key.start_boottime, key.pid_ns_inum)
+}
+
+/// Reconstrói uma `ProcessKey` a partir da string serializada.
+fn string_to_process_key(s: &str) -> Option<antivirus_common::ProcessKey> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 4 || parts[0] != "proc" {
+        return None;
+    }
+    Some(antivirus_common::ProcessKey {
+        pid: parts[1].parse().ok()?,
+        start_boottime: parts[2].parse().ok()?,
+        pid_ns_inum: parts[3].parse().ok()?,
+        _pad: 0,
     })
 }
 

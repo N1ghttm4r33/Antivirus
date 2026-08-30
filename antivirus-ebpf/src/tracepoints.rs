@@ -55,6 +55,9 @@ unsafe fn emit_lsm_event_str(event_type: u8, src: *const u8, max_len: usize) {
     (*data).uid = aya_ebpf::helpers::bpf_get_current_uid_gid() as u32;
     (*data).event_type = event_type;
     (*data).comm = bpf_get_current_comm().unwrap_or([0u8; 16]);
+    let (start_boottime, ns_id) = crate::lsm_hooks::current_process_identity();
+    (*data).start_boottime = start_boottime;
+    (*data).ns_id = ns_id;
     
     (*data).kind = match event_type {
         b'x' => 7,

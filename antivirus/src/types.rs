@@ -233,8 +233,8 @@ impl ThreatEvent {
             | ThreatEvent::PtraceObserved { pid, .. }
             | ThreatEvent::SuspiciousConnect { pid, .. } => Some(*pid),
             ThreatEvent::ElifBinary { scan_job, .. } => Some(scan_job.pid),
-            ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| *v),
-            ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| *v),
+            ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| v.pid),
+            ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| v.pid),
             ThreatEvent::TlsFingerprint { .. }
             | ThreatEvent::Ipv6Net { .. }
             | ThreatEvent::ArpSpoof { .. } => None,
@@ -243,7 +243,11 @@ impl ThreatEvent {
 
     pub fn resolve_key(&self) -> ScoreKey {
         if let Some(pid) = self.resolve_pid() {
-            ScoreKey::Process(pid)
+            // Resolução lazy da identidade composta: `observe` é cacheado no
+            // DashMap (1 lookup) e resolve (start_boottime, pid_ns_inum) via
+            // procfs na 1ª vez — protege contra PID-reuse/namespace confusion
+            // sem inflar o layout de cada variante ThreatEvent.
+            ScoreKey::Process(crate::proc_info::observe(pid))
         } else {
             match self {
                 ThreatEvent::MaliciousDns { src_ip, .. } => ScoreKey::IP(*src_ip),
@@ -286,7 +290,9 @@ pub struct ThreatScore {
 #[derive(Hash, Eq, PartialEq)]
 pub enum ScoreKey {
     IP(u32),
-    Process(u32),
+    /// Correlação por identidade composta (ns, pid, start) — protege contra
+    /// PID-reuse e namespace confusion na agregação de score.
+    Process(antivirus_common::ProcessKey),
     File(u32),
     Unknown,
 }

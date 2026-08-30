@@ -321,7 +321,15 @@ pub async fn lsm_reader(
             let ev = unsafe { &*(data.as_ptr() as *const crate::networking::LsmEventBin) };
 
             if ev.ppid > 0 {
-                PROCESS_TREE.insert(ev.pid, ev.ppid);
+                // Árvore de parentesco por identidade COMPOSTA (ns, pid, start):
+                // procede por procfs (fonte canônica dos correlation maps) para
+                // bater com os lookups do decision_engine/watchdog. PID-reuse e
+                // mudança de namespace produzem uma chave diferente → o filho
+                // não herda score de uma encarnação anterior.
+                PROCESS_TREE.insert(
+                    crate::proc_info::observe(ev.pid),
+                    crate::proc_info::observe(ev.ppid),
+                );
             }
 
             let payload_len = (ev.payload_len as usize).min(256);
@@ -474,7 +482,7 @@ pub async fn lsm_reader(
                     if ev.payload_len == 4 {
                         let ip_bytes: [u8; 4] = ev.payload[..4].try_into().unwrap_or([0; 4]);
                         let dst_ip = u32::from_ne_bytes(ip_bytes);
-                        IP_TO_PID.insert(dst_ip, ev.pid);
+                        IP_TO_PID.insert(dst_ip, crate::proc_info::observe(ev.pid));
                     }
                 }
                 b'd' => {

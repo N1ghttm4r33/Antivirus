@@ -118,6 +118,16 @@ pub struct LsmEvent {
     pub payload: [u8; 256],
     pub kind: u8, // 1 = bprm_check_security, 2 = file_open, 3 = execve
     pub exec_key: ExecKey,
+    // ---- campos aditivos p/ identidade composta (híbrido) ----
+    // Adicionados no FIM para manter compatibilidade de offsets com o mirror
+    // userspace (networking::LsmEventBin); a captura é feita no kernel via
+    // task_struct (start_boottime) e nsproxy->pid_ns_for_children->ns.inum.
+    /// Início do processo (kernel monotônico) — identifica a encarnação
+    /// (PID é reciclado; (pid, start_boottime) desambigua encarnações).
+    pub start_boottime: u64,
+    /// Inode do pid namespace do processo (desambigua PIDs entre containers).
+    pub ns_id: u32,
+    pub _pad: u32,
 }
 
 #[map(name = "LSM_EVENTS")]

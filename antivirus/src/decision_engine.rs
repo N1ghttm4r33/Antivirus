@@ -78,18 +78,24 @@ pub fn evict_lru_file(cache: &mut HashMap<[u8; 32], (Decision, Instant)>) {
     }
 }
 
-pub fn get_inherited_score(pid: u32, scores: &HashMap<crate::ScoreKey, crate::ThreatScore>) -> f32 {
-    let mut current_pid = pid;
+pub fn get_inherited_score(child: antivirus_common::ProcessKey, scores: &HashMap<crate::ScoreKey, crate::ThreatScore>) -> f32 {
+    let mut current = child;
     let mut inherited_score = 0.0;
     let mut depth = 1;
 
+    // Caminha na árvore de processos usando a identidade composta
+    // (ns, pid, start) — protege contra PID-reuse e namespace confusion:
+    // um PID reciclado NÃO resolve para o mesmo nó pai.
     while depth <= 3 {
-        if let Some(ppid_ref) = PROCESS_TREE.get(&current_pid) {
+        if let Some(ppid_ref) = PROCESS_TREE.get(&current) {
             let ppid = *ppid_ref;
             if let Some(parent_score) = scores.get(&crate::ScoreKey::Process(ppid)) {
                 inherited_score += parent_score.total() * (0.5_f32.powi(depth));
             }
-            current_pid = ppid;
+            if ppid == current {
+                break; // guarda contra ciclos
+            }
+            current = ppid;
             depth += 1;
         } else {
             break;
@@ -284,16 +290,16 @@ pub async fn decision_engine(
             };
             if kills >= 2 {
                 METRICS.respawn_events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let ppid = PROCESS_TREE.get(pid).map(|v| *v);
+                let ppid = PROCESS_TREE.get(&crate::proc_info::observe(*pid)).map(|v| *v);
                 log::error!(
                     "🚨 WATCHDOG DETECTADO: binário (inode={} dev={}) renasceu {}x após kill — escalando resposta (ppid={:?})",
-                    exec_key.inode, exec_key.dev, kills, ppid
+                    exec_key.inode, exec_key.dev, kills, ppid.map(|p| p.pid)
                 );
                 if let Some(ppid) = ppid {
-                    if ppid as u32 != std::process::id() && ppid > 1 {
-                        crate::proc_info::safe_kill(ppid as u32);
-                        log::warn!(" pai {ppid} morto: respawn loop cortado na origem");
-                        if let Some(pkey) = exec_key_of_pid(ppid as u32) {
+                    if ppid.pid != std::process::id() && ppid.pid > 1 {
+                        crate::proc_info::safe_kill(ppid.pid);
+                        log::warn!(" pai {} morto: respawn loop cortado na origem", ppid.pid);
+                        if let Some(pkey) = exec_key_of_pid(ppid.pid) {
                             let mut map = exec_map.lock().await;
                             let _ = insert_exec_decision(&mut map, pkey, 2);
                             drop(map);
@@ -331,8 +337,10 @@ pub async fn decision_engine(
             Some(d)
         } else {
             let key = event.resolve_key();
-            let pid_opt = event.resolve_pid();
-            let inherited_score = pid_opt.map(|p| get_inherited_score(p, &scores)).unwrap_or(0.0);
+            let inherited_score = match &key {
+                crate::ScoreKey::Process(pk) => get_inherited_score(*pk, &scores),
+                _ => 0.0,
+            };
             let score = scores.entry(key).or_insert_with(|| crate::ThreatScore {
                 net: 0.0,
                 file: 0.0,
