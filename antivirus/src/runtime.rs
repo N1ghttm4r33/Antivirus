@@ -740,8 +740,19 @@ pub async fn elif_actor(
         }
 
         let mut bin_features = match crate::binary_analysis::extract_features(path) {
-            Some(features) => features,
-            None => continue,
+            Ok(Some(features)) => features,
+            Ok(None) => continue,
+            Err(escaped) => {
+                // Path recusado por conter symlink / tentar escapar: provável
+                // symlink-swap; loga como evento suspeito e pula análise.
+                let _ = tx
+                    .send(ThreatEvent::SymlinkEscape {
+                        pid: ev.pid,
+                        path: escaped,
+                    })
+                    .await;
+                continue;
+            }
         };
 
         // Payload empacotado: tenta descompactar (UPX) em thread bloqueante

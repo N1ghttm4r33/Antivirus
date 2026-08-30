@@ -98,6 +98,7 @@ pub async fn trust_scan_actor(
     trusted_exec: Option<
         Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, ExecTrust>>>,
     >,
+    event_tx: tokio::sync::mpsc::Sender<crate::types::ThreatEvent>,
     mut rx: mpsc::Receiver<TrustJob>,
     ttl_secs: u64,
 ) -> anyhow::Result<()> {
@@ -156,10 +157,20 @@ pub async fn trust_scan_actor(
         }
 
         // ---- Scan de confiança (1x por binário por TTL) ----------------------
-        let bytes = match std::fs::read(&job.path) {
-            Ok(b) if (b.len() as u64) <= MAX_TRUST_BYTES => b,
+        // Leitura por openat2(RESOLVE_NO_SYMLINKS): path com symlink/escape é
+        // recusado aqui e vira evento suspeito (possível symlink-swap/TOCTOU).
+        let bytes = match crate::secure_open::read_analysis(Path::new(&job.path), MAX_TRUST_BYTES) {
+            Ok(Some(b)) => b,
             // Arquivo gigante/ilegível: não confia (fica desconhecido).
-            _ => continue,
+            Ok(None) => continue,
+            Err(escaped) => {
+                log::warn!("TRUST_GATE: path recusado por segurança (possível symlink-swap): {escaped}");
+                let _ = event_tx.try_send(crate::types::ThreatEvent::SymlinkEscape {
+                    pid: job.pid,
+                    path: escaped,
+                });
+                continue;
+            }
         };
         let sha256: [u8; 32] = Sha256::digest(&bytes).into();
         let md5: [u8; 16] = md5::compute(&bytes).into();
@@ -200,34 +211,60 @@ pub async fn trust_scan_actor(
             //    (UPX/alta entropia podem ser legítimos); só marca dirty quando o
             //    sinal for forte — e ajuda o ELiF/YARA a confirmar.
             if scan_clean {
-                if let Some(pf) = crate::prefilter::analyze_path(Path::new(&job.path)) {
-                    use crate::prefilter::Flag as PF;
-                    let strong = pf.entropy_bits >= 7.5 && pf.nul_density < 0.2;
-                    if pf.flags.contains(&PF::Packed) || strong {
-                        scan_clean = false;
-                        log::warn!(
-                            "TRUST_GATE: {} -> ScannedDirty (prefilter: entropy={:.1} nul={:.2} flags={:?})",
-                            job.path, pf.entropy_bits, pf.nul_density, pf.flags
-                        );
+                match crate::prefilter::analyze_path(Path::new(&job.path)) {
+                    Err(escaped) => {
+                        // Path recusado por conter symlink / tentar escapar da
+                        // base: provável tentativa de escape (symlink swap).
+                        // Pula a análise confiável deste arquivo e loga como
+                        // evento suspeito no threat_engine.
+                        log::warn!("TRUST_GATE: path recusado por segurança (possível symlink-swap): {escaped}");
+                        let _ = event_tx.try_send(crate::types::ThreatEvent::SymlinkEscape {
+                            pid: job.pid,
+                            path: escaped,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Ok(Some(pf)) => {
+                        use crate::prefilter::Flag as PF;
+                        let strong = pf.entropy_bits >= 7.5 && pf.nul_density < 0.2;
+                        if pf.flags.contains(&PF::Packed) || strong {
+                            scan_clean = false;
+                            log::warn!(
+                                "TRUST_GATE: {} -> ScannedDirty (prefilter: entropy={:.1} nul={:.2} flags={:?})",
+                                job.path, pf.entropy_bits, pf.nul_density, pf.flags
+                            );
+                        }
                     }
                 }
             }
 
             // 4) Métricas ELiF (pack / entropia / minimal loader).
-            if let Some(f) = crate::binary_analysis::extract_features(Path::new(&job.path)) {
-                if f.packed
-                    || f.rx_high_entropy
-                    || f.text_high_entropy
-                    || f.minimal_loader
-                    || f.no_libc_but_syscalls
-                {
-                    scan_clean = false;
-                    log::warn!(
-                        "TRUST_GATE: {} -> ScannedDirty (ELiF: packed={} rx_hi={} text_hi={} minimal={} no_libc_syscalls={})",
-                        job.path, f.packed, f.rx_high_entropy, f.text_high_entropy,
-                        f.minimal_loader, f.no_libc_but_syscalls
-                    );
+            match crate::binary_analysis::extract_features(Path::new(&job.path)) {
+                Err(escaped) => {
+                    log::warn!("TRUST_GATE: path recusado por segurança (possível symlink-swap) ao analisar ELiF: {escaped}");
+                    let _ = event_tx.try_send(crate::types::ThreatEvent::SymlinkEscape {
+                        pid: job.pid,
+                        path: escaped,
+                    });
+                    continue;
                 }
+                Ok(Some(f)) => {
+                    if f.packed
+                        || f.rx_high_entropy
+                        || f.text_high_entropy
+                        || f.minimal_loader
+                        || f.no_libc_but_syscalls
+                    {
+                        scan_clean = false;
+                        log::warn!(
+                            "TRUST_GATE: {} -> ScannedDirty (ELiF: packed={} rx_hi={} text_hi={} minimal={} no_libc_syscalls={})",
+                            job.path, f.packed, f.rx_high_entropy, f.text_high_entropy,
+                            f.minimal_loader, f.no_libc_but_syscalls
+                        );
+                    }
+                }
+                Ok(None) => {}
             }
 
             // 5) YARA: qualquer match = NÃO confia.
@@ -255,7 +292,21 @@ pub async fn trust_scan_actor(
                     }
                 }
                 if let Some(rs) = rules.as_ref() {
-                    if let Ok(file) = std::fs::File::open(&job.path) {
+                    let opened = match crate::secure_open::open_read_analysis(Path::new(&job.path)) {
+                        crate::secure_open::OpenGuard::Ok(f) => Some(f),
+                        crate::secure_open::OpenGuard::Io => None,
+                        crate::secure_open::OpenGuard::Escape { path } => {
+                            // Path trocado entre o hash e o mmap (symlink-swap):
+                            // recusado, vira evento suspeito.
+                            log::warn!("TRUST_GATE: path recusado por segurança (possível symlink-swap) ao mapear p/ YARA: {path}");
+                            let _ = event_tx.try_send(crate::types::ThreatEvent::SymlinkEscape {
+                                pid: job.pid,
+                                path,
+                            });
+                            continue;
+                        }
+                    };
+                    if let Some(file) = opened {
                         // SAFETY: mmap somente-leitura de arquivo regular já aberto.
                         if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                             let mut scanner = Scanner::new(rs.as_ref());

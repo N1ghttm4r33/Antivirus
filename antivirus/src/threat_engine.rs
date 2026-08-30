@@ -555,6 +555,15 @@ pub fn decide(
             score.file += 8.0;
         }
 
+        ThreatEvent::SymlinkEscape { pid, path } => {
+            // Path recusado por conter symlink / escapar da base de análise
+            // (TOCTOU / symlink swap). Sinal de adversário ativo: marca o
+            // processo, mas não mata sozinho (pode ser path legítimo com
+            // link que o sistema cria).
+            log::warn!("SYMLINK-ESCAPE observado: pid={pid} path={path}");
+            score.file += 12.0;
+        }
+
         ThreatEvent::SuspiciousConnect { src_ip, port, .. } => {
             score.net += 20.0;
 

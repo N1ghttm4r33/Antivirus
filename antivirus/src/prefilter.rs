@@ -217,13 +217,19 @@ pub fn sniff_bytes(bytes: &[u8]) -> FileFormat {
 }
 
 /// Pré-análise lendo uma amostra do arquivo em disco (não o arquivo todo).
-/// Retorna `None` se ilegível.
-pub fn analyze_path(path: &std::path::Path) -> Option<PrefilterReport> {
-    let mut f = std::fs::File::open(path).ok()?;
+/// Retorna `None` se ilegível; `Err(path)` se o path foi recusado por
+/// conter symlink / tentar escapar da base (provável tentativa de escape
+/// via symlink swap — o caller deve logar isso como evento suspeito).
+pub fn analyze_path(path: &std::path::Path) -> Result<Option<PrefilterReport>, String> {
+    let mut f = match crate::secure_open::open_read_analysis(path) {
+        crate::secure_open::OpenGuard::Ok(f) => f,
+        crate::secure_open::OpenGuard::Escape { path } => return Err(path),
+        crate::secure_open::OpenGuard::Io => return Ok(None),
+    };
     let mut buf = vec![0u8; SAMPLE_LEN];
-    let n = f.read(&mut buf).ok()?;
+    let n = f.read(&mut buf).ok().ok_or_else(|| "falha ao ler amostra".to_string())?;
     buf.truncate(n);
-    Some(analyze(&buf))
+    Ok(Some(analyze(&buf)))
 }
 
 #[cfg(test)]

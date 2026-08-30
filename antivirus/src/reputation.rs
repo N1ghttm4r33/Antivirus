@@ -158,6 +158,8 @@ fn negative_signals(exe: &str) -> bool {
         return *c;
     }
     let neg = crate::binary_analysis::extract_features(Path::new(exe))
+        .ok()
+        .flatten()
         .map(|f| {
             f.packed
                 || f.rx_high_entropy

@@ -5,6 +5,7 @@ mod binary_analysis;
 mod config;
 mod decision_engine;
 mod scan_engine;
+mod secure_open;
 mod identity_protector;
 mod integrity;
 mod reputation;
@@ -553,6 +554,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.yara.clone(),
             allowlist.clone(),
             trusted_exec.clone(),
+            event_tx.clone(),
             trust_rx,
             trust_ttl_secs,
         ));

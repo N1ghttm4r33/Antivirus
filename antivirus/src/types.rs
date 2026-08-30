@@ -214,6 +214,13 @@ pub enum ThreatEvent {
         src_ip: u32,
         port: u16,
     },
+    /// Path recusado por conter symlink / tentar escapar da base de análise
+    /// (openat2 RESOLVE_NO_SYMLINKS|BENEATH). Provável tentativa de TOCTOU /
+    /// symlink swap. Sinal de atividade suspeita, não é kill automático.
+    SymlinkEscape {
+        pid: u32,
+        path: String,
+    },
 }
 
 impl ThreatEvent {
@@ -232,6 +239,7 @@ impl ThreatEvent {
             | ThreatEvent::MemfdExec { pid, .. }
             | ThreatEvent::PtraceObserved { pid, .. }
             | ThreatEvent::SuspiciousConnect { pid, .. } => Some(*pid),
+            ThreatEvent::SymlinkEscape { pid, .. } => Some(*pid),
             ThreatEvent::ElifBinary { scan_job, .. } => Some(scan_job.pid),
             ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| v.pid),
             ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| v.pid),

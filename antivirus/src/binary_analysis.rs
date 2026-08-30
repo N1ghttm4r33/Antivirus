@@ -196,8 +196,29 @@ pub fn score_binary_features(f: &BinaryFeatures) -> f32 {
     s.total
 }
 
-pub fn extract_features(path: &Path) -> Option<BinaryFeatures> {
-    let elf = Binary::parse(path.to_str()?)?;
+/// Análise estrutural de um binário, com validação segura do path ANTES de
+/// invocar o parser LIEF. `Err(path)` = path recusado por conter symlink /
+/// tentar escapar (possível symlink-swap — o caller deve logar como evento
+/// suspeito). O parser LIEF reabre o arquivo pelo path (janela residual
+/// pequena após a validação), mas o path já foi confirmado como não-symlink.
+pub fn extract_features(path: &Path) -> Result<Option<BinaryFeatures>, String> {
+    match crate::secure_open::open_read_analysis(path) {
+        crate::secure_open::OpenGuard::Escape { path } => return Err(path),
+        crate::secure_open::OpenGuard::Io => return Ok(None),
+        crate::secure_open::OpenGuard::Ok(_) => {}
+    }
+    extract_features_impl(path)
+}
+
+/// Implementação original (parse LIEF pelo path), sem a validação de segurança.
+fn extract_features_impl(path: &Path) -> Result<Option<BinaryFeatures>, String> {
+    let elf = match path.to_str() {
+        Some(name) => match Binary::parse(name) {
+            Some(e) => e,
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
 
     let mut suspicious_section_names = 0;
     let sections: Vec<_> = elf.sections().collect();
@@ -385,7 +406,7 @@ pub fn extract_features(path: &Path) -> Option<BinaryFeatures> {
     let function_count = elf.symtab_symbols().filter(|s| s.get_type() == lief::elf::symbol::Type::FUNC).count();
     let very_few_functions = function_count < 5;
 
-    Some(BinaryFeatures {
+    Ok(Some(BinaryFeatures {
         section_count,
         suspicious_section_names,
         entry_outside_text,
@@ -430,7 +451,7 @@ pub fn extract_features(path: &Path) -> Option<BinaryFeatures> {
         close_wx_segments,
         packed: suspicious_section_names > 0,
         unpacked_sha256: None,
-    })
+    }))
 }
 
 /// Tenta descompactar um binário UPX para um arquivo temporário.

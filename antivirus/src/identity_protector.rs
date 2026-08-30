@@ -110,19 +110,12 @@ fn exe_path(pid: u32) -> Option<String> {
 /// Verdadeira posse do arquivo: segue o caminho até o ancestral existente mais
 /// próximo (o arquivo pode não existir ainda, ex.: criação de `.tmp`), e devolve
 /// o UID dono. Usado para detectar ACESSO CRUZADO entre usuários locais.
+///
+/// Resolução via `openat2(O_PATH)` com `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`
+/// — um symlink para fora do diretório esperado é REcusado (não seguido) e o
+/// escape vira evento suspeito logado, em vez de seguir silenciosamente.
 fn path_owner_uid(path: &str) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    let mut p = std::path::Path::new(path).to_path_buf();
-    loop {
-        match std::fs::metadata(&p) {
-            Ok(md) => return Some(md.uid()),
-            Err(_) => {
-                if !p.pop() {
-                    return None;
-                }
-            }
-        }
-    }
+    crate::secure_open::path_owner_uid_secure_str(path)
 }
 
 /// Resolve a decisão de acesso a dados sensíveis.
