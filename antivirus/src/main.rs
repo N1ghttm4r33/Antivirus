@@ -200,6 +200,28 @@ async fn main() -> anyhow::Result<()> {
         info!("POLICY: modo observação (nenhuma heurística nega no kernel; eventos reportados)");
     }
 
+    // Portas suspeitas de C2/ML: data-driven (não hardcoded no kernel). Popula
+    // o map `SUSPICIOUS_PORTS` a partir de [policy].suspicious_ports da config.
+    let mut suspicious_ports_map: aya::maps::HashMap<_, u16, u32> = aya::maps::HashMap::try_from(
+        ebpf.map_mut("SUSPICIOUS_PORTS").context("map SUSPICIOUS_PORTS ausente")?,
+    )?;
+    for &port in cfg.policy.suspicious_ports.iter() {
+        if port == 0 {
+            continue;
+        }
+        suspicious_ports_map.insert(
+            port,
+            antivirus_common::PORT_FLAG_REPORT | antivirus_common::PORT_FLAG_KILL,
+            0,
+        )?;
+    }
+    if !cfg.policy.suspicious_ports.is_empty() {
+        info!(
+            "Portas suspeitas C2 carregadas ({:?})",
+            cfg.policy.suspicious_ports
+        );
+    }
+
     // Política anti-wipe: bloqueio SÍNCRONO no kernel de escrita em block
     // devices (fail-open; independente de SIGNAL_ENABLED).
     {
@@ -309,6 +331,14 @@ async fn main() -> anyhow::Result<()> {
                 warn!("Programa LSM não encontrado no ELF: {}", prog_name);
             }
         }
+    }
+
+    // Após todo o carregamento de eBPF/LSM (que exigia as capabilities), e se
+    // `features.cap_drop` estiver habilitado, dropa do bounding set as
+    // capabilities irrelevantes — defense-in-depth: reduz o que um atacante
+    // consegue escalar mesmo comprometendo o processo. Irreversível; exige root.
+    if cfg.features.cap_drop {
+        crate::self_defense::drop_unneeded_capabilities();
     }
 
     let hyperscan_engine = NetScanEngine::new_net();
@@ -487,7 +517,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(blocklist_actor(blocklist, flow_block_map, block_rx));
         tokio::spawn(net_reader(net_ring, net_tx.clone(), url_bloom, drop_counts_arc.clone()));
         tokio::spawn(net_scan_actor(hyperscan_engine, net_rx, event_tx.clone()));
-        tokio::spawn(lsm_reader(lsm_ring, lsm_tx.clone(), event_tx.clone(), drop_counts_arc.clone(), allowlist.clone()));
+        tokio::spawn(lsm_reader(lsm_ring, lsm_tx.clone(), event_tx.clone(), drop_counts_arc.clone(), allowlist.clone(), cfg.policy.suspicious_ports.clone()));
         tokio::spawn(hash_actor(
             db.clone(),
             lsm_rx,

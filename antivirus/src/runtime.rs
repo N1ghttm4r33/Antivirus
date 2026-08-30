@@ -274,6 +274,7 @@ pub async fn lsm_reader(
     event_tx: mpsc::Sender<ThreatEvent>,
     drop_counts: std::sync::Arc<Option<PerCpuArray<MapData, u64>>>,
     allowlist: std::sync::Arc<crate::allowlist::Allowlist>,
+    suspicious_ports: Vec<u16>,
 ) {
     use std::collections::HashMap;
     // Detecção de ransomware por rajada: conta operações de delete/rename
@@ -480,7 +481,7 @@ pub async fn lsm_reader(
                     if ev.payload_len == 2 {
                         let port_bytes: [u8; 2] = ev.payload[..2].try_into().unwrap_or([0; 2]);
                         let port = u16::from_ne_bytes(port_bytes);
-                        if matches!(port, 4444 | 1337 | 4445 | 8888) {
+                        if suspicious_ports.contains(&port) {
                             log::warn!("ALERTA: PID {} tentou BIND na porta suspeita {}", ev.pid, port);
                             try_send_threat(&event_tx, ThreatEvent::SuspiciousBind { pid: ev.pid, port });
                         }

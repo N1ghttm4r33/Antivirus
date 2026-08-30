@@ -594,6 +594,26 @@ pub fn decide(
             }
         }
 
+        ThreatEvent::Ipv6Net { reason, .. } => {
+            // IPv6: sem mapas de bloqueio por endereço (128-bit). Registra
+            // observações úteis para correlação, sem decidir sozinho.
+            score.net += match reason {
+                NetObservation::SuspiciousPayload => 20.0,
+                NetObservation::Ipv6Redirect => 40.0,
+                NetObservation::NonIpv4 => 0.0,
+                _ => 5.0,
+            };
+            log::warn!("⚠️ VPN/NAT v6 observado: reason={:?}", reason);
+        }
+
+        ThreatEvent::ArpSpoof { spa, .. } => {
+            // Spoofing de MAC/IP dentro da LAN = sinal forte de MiTM/ARP-poison.
+            score.net += 70.0;
+            if current_total >= 70.0 {
+                return Some(crate::Decision::BlockIP(*spa));
+            }
+        }
+
         // ======================================================
         // HYPERSCAN
         // ======================================================

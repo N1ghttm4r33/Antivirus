@@ -34,6 +34,15 @@ pub const POLICY_KILL_C2_PORTS: u32 = 1 << 3;
 pub const POLICY_KILL_ALL: u32 =
     POLICY_KILL_RWX | POLICY_KILL_MEMFD | POLICY_KILL_PTRACE | POLICY_KILL_C2_PORTS;
 
+// ---------------------------------------------------------------------------
+// Flags das portas do map `SUSPICIOUS_PORTS` (porta -> bitmask). O userspace
+// popula o map a partir de `[policy].suspicious_ports`; o kernel consulta.
+// ---------------------------------------------------------------------------
+/// Reportar connect/bind para a porta como suspeito (C2, T1071/T1043).
+pub const PORT_FLAG_REPORT: u32 = 1 << 0;
+/// Negar o connect no kernel quando `kill_c2_ports` estiver armado.
+pub const PORT_FLAG_KILL: u32 = 1 << 1;
+
 /// Identidade universal de processo. PIDs são reciclados pelo kernel, então
 /// `pid` sozinho NÃO identifica um processo entre observações. A dupla
 /// (pid, start_boottime) identifica a "encarnação" do processo; `pid_ns_inum`

@@ -12,7 +12,7 @@ use crate::maps::{LSM_EVENT_TASK_FIX_SETUID, LSM_EVENT_UNSHARE, LSM_EVENT_USERNS
 use crate::maps::{LSM_EVENT_FILE_IOCTL, LSM_EVENT_DEV_WRITE, LSM_EVENT_EXEC_DENIED, EXEC_DECISION_MAP, AGENT_PID, DEV_WRITE_BLOCK, SIGNAL_ENABLED, should_emit_throttled, block_ip, is_temp_blocked, is_flow_blocked};
 use crate::maps::{policy_bit, is_trusted_exec, is_trusted_pid};
 use crate::maps::{LSM_EVENT_RWX, LSM_EVENT_MEMFD_EXEC, LSM_EVENT_PTRACE_BLOCK, LSM_EVENT_SUSPICIOUS_CONNECT};
-use antivirus_common::{POLICY_KILL_RWX, POLICY_KILL_MEMFD, POLICY_KILL_PTRACE, POLICY_KILL_C2_PORTS};
+use antivirus_common::{POLICY_KILL_RWX, POLICY_KILL_MEMFD, POLICY_KILL_PTRACE, POLICY_KILL_C2_PORTS, PORT_FLAG_REPORT, PORT_FLAG_KILL};
 use crate::maps::LSM_EVENT_INODE_UNLINK;
 use crate::maps::LSM_EVENT_INODE_RENAME;
 use crate::maps::{PROT_WRITE, PROT_EXEC, FMODE_WRITE, S_IFBLK};
@@ -440,19 +440,27 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
                     }
 
                     // Portas típicas de C2 / movimento lateral (T1071/T1043):
-                    // SEMPRE reportam (evento `J` com a porta); só bloqueiam
-                    // com `policy.kill_c2_ports` armado. Evita quebrar serviços
-                    // legítimos (ex.: adb na 5555, jupyter na 8888) por padrão.
-                    if matches!(dst_port, 4444 | 1337 | 4445 | 8888 | 1234 | 5555) {
-                        if should_emit_throttled(LSM_EVENT_SUSPICIOUS_CONNECT) {
-                            // payload = ip (4, native) + porta (2, big-endian)
-                            let mut payload = [0u8; 6];
-                            payload[..4].copy_from_slice(&ip_bytes);
-                            payload[4..].copy_from_slice(&dst_port.to_be_bytes());
-                            emit_lsm_event_str(LSM_EVENT_SUSPICIOUS_CONNECT, payload.as_ptr(), 6);
-                        }
-                        if policy_bit(POLICY_KILL_C2_PORTS) && signal_enabled_and_not_agent() {
-                            return -1;
+                    // a lista é CONFIGURÁVEL (map `SUSPICIOUS_PORTS` populado do
+                    // userspace — [policy].suspicious_ports; default = um conjunto
+                    // conhecido). SEMPRE reportam (evento `J` com a porta); só
+                    // bloqueiam com `policy.kill_c2_ports` armado e quando a porta
+                    // tem PORT_FLAG_KILL. Evita quebrar serviços legítimos
+                    // (ex.: adb na 5555, jupyter na 8888) por padrão.
+                    if let Some(pflags) = unsafe { crate::maps::SUSPICIOUS_PORTS.get(&dst_port) } {
+                        if pflags & PORT_FLAG_REPORT != 0 {
+                            if should_emit_throttled(LSM_EVENT_SUSPICIOUS_CONNECT) {
+                                // payload = ip (4, native) + porta (2, big-endian)
+                                let mut payload = [0u8; 6];
+                                payload[..4].copy_from_slice(&ip_bytes);
+                                payload[4..].copy_from_slice(&dst_port.to_be_bytes());
+                                emit_lsm_event_str(LSM_EVENT_SUSPICIOUS_CONNECT, payload.as_ptr(), 6);
+                            }
+                            if (pflags & PORT_FLAG_KILL != 0)
+                                && policy_bit(POLICY_KILL_C2_PORTS)
+                                && signal_enabled_and_not_agent()
+                            {
+                                return -1;
+                            }
                         }
                     }
 

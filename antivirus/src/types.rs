@@ -103,6 +103,12 @@ pub enum NetObservation {
     DroppedByXdp(u8),
     Malformed,
     SuspiciousPayload,
+    /// Resposta ARP observada (candidata a detecção de spoofing de MAC/IP).
+    ArpReply,
+    /// ICMPv6 redirect (anúncio de rota) observado.
+    Ipv6Redirect,
+    /// Evento de observação não-IPv4 (IPv6, outros).
+    NonIpv4,
     Unknown(u8),
 }
 
@@ -115,6 +121,18 @@ pub enum ThreatEvent {
         proto: u8,
         reason: NetObservation,
         payload: [u8; 256],
+    },
+    /// Evento de observação IPv6 (ou não-IPv4), com endereço de origem 128-bit.
+    Ipv6Net {
+        src: [u8; 16],
+        dst_port: u16,
+        proto: u8,
+        reason: NetObservation,
+    },
+    /// Detecção de spoofing: um mesmo IP (SPA) foi anunciado por MACs distintos.
+    ArpSpoof {
+        spa: u32,
+        mac: [u8; 6],
     },
     FileExec {
         pid: u32,
@@ -217,7 +235,9 @@ impl ThreatEvent {
             ThreatEvent::ElifBinary { scan_job, .. } => Some(scan_job.pid),
             ThreatEvent::MaliciousDns { src_ip, .. } | ThreatEvent::Net { src_ip, .. } => crate::IP_TO_PID.get(src_ip).map(|v| *v),
             ThreatEvent::HyperscanNet(ev) => crate::IP_TO_PID.get(&ev.src_ip).map(|v| *v),
-            ThreatEvent::TlsFingerprint { .. } => None,
+            ThreatEvent::TlsFingerprint { .. }
+            | ThreatEvent::Ipv6Net { .. }
+            | ThreatEvent::ArpSpoof { .. } => None,
         }
     }
 
@@ -230,6 +250,7 @@ impl ThreatEvent {
                 ThreatEvent::Net { src_ip, .. } => ScoreKey::IP(*src_ip),
                 ThreatEvent::TlsFingerprint { src_ip, .. } => ScoreKey::IP(*src_ip),
                 ThreatEvent::HyperscanNet(ev) => ScoreKey::IP(ev.src_ip),
+                ThreatEvent::ArpSpoof { spa, .. } => ScoreKey::IP(*spa),
                 _ => ScoreKey::Unknown,
             }
         }

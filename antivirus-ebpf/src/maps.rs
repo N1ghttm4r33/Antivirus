@@ -1,5 +1,5 @@
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{Array, BloomFilter, LruHashMap, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{Array, BloomFilter, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 
 // Constantes de eventos LSM
@@ -46,6 +46,9 @@ pub const REASON_PORT_SCAN: u8 = 1;
 pub const REASON_XMAS_SCAN: u8 = 3;
 pub const REASON_MALFORMED: u8 = 4;
 pub const REASON_SUSPICIOUS_PAYLOAD: u8 = 5;
+pub const REASON_ARP_SPOOF: u8 = 6;
+pub const REASON_ICMPV6_REDIRECT: u8 = 7;
+pub const REASON_NON_IPV4: u8 = 8;
 
 #[map(name = "AYA_LOGS")]
 pub static mut AYA_LOGS: RingBuf = RingBuf::with_byte_size(1 << 17, 0);
@@ -94,6 +97,11 @@ pub struct NetEvent {
     pub reason: u8,
     pub payload_len: u8,
     pub payload: [u8; 256],
+    // ---- campos aditivos p/ não-IPv4 (mantêm os offsets acima intactos) ----
+    /// IPv6 source (16 bytes). [0;16] em eventos IPv4.
+    pub src_ip6: [u8; 16],
+    /// 1 se o evento é de dimensão IPv6 (senão 0 = IPv4/ARP).
+    pub is_ipv6: u8,
 }
 
 #[repr(C)]
@@ -145,6 +153,15 @@ pub static mut POLICY_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
 /// alerta. `max_entries(32)` dá faixa suficiente para N sentinelas separadas.
 #[map(name = "TRUST_CANARY")]
 pub static mut TRUST_CANARY: Array<u32> = Array::with_max_entries(32, 0);
+
+/// Portas suspeitas de C2 / movimento lateral, CONFIGURÁVEIS (não mais uma
+/// lista mágica hardcoded). `port -> bitmask` usando `PORT_FLAG_*` de
+/// `antivirus_common`. Populado pelo userspace a partir da seção
+/// `[policy].suspicious_ports` da config. Permite ampliar a cobertura para
+/// qualquer porta sem recompilar o kernel.
+#[map(name = "SUSPICIOUS_PORTS")]
+pub static mut SUSPICIOUS_PORTS: HashMap<u16, u32> =
+    HashMap::<u16, u32>::with_max_entries(256, 0);
 
 /// Consulta um bit específico da máscara de política. Fail-open: mapa
 /// indisponível = política desarmada (apenas observar).

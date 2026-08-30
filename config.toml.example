@@ -12,13 +12,15 @@ iface = "wlp3s0"
 [features]
 bpf_signal = true        # capacidade de containment (default true)
 block_dev_write = true   # anti-wipe: nega escrita em block device (dd/wipefs)
+#cap_drop = false        # drop de caps irrelevantes do bounding set (defense-in-depth;
+                         # default false — irreversível, exige root; teste em lab antes)
 
 # Heurísticas de enforcement — TODAS default OFF (= observar e reportar).
 # Armadas, cada uma pode negar/kill no kernel e QUEBRAR software legítimo:
 # - kill_rwx: RWX é usado por JITs legítimos (V8/Electron, JVM, Mesa/llvmpipe)
 # - kill_memfd: memfd+fexecve é usado por lançadores legítimos (Firefox etc.)
 # - kill_ptrace: quebra debuggers/profilers
-# - kill_c2_ports: 4444/1337/8888/1234/5555 têm usos legítimos
+# - kill_c2_ports: as portas listadas em suspicious_ports têm usos legítimos
 # - kill_all: modo agressivo (lab/CTF) — liga todas de uma vez
 [policy]
 kill_rwx = false
@@ -26,6 +28,10 @@ kill_memfd = false
 kill_ptrace = false
 kill_c2_ports = false
 kill_all = false
+# Portas suspeitas de C2/movimento lateral (data-driven -> map eBPF
+# SUSPICIOUS_PORTS). Reportadas ('J'); negadas no kernel só se kill_c2_ports
+# estiver armado. Adicionar portas aqui NÃO exige recompilar o eBPF.
+suspicious_ports = [4444, 1337, 4445, 8888, 1234, 5555]
 
 # ---------------------------------------------------------------------------
 # Persistência durável (redb)

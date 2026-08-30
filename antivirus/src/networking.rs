@@ -28,6 +28,9 @@ pub struct NetEvent {
     pub reason: u8,
     pub payload_len: u8,
     pub payload: [u8; MAX_PAYLOAD],
+    // Campos aditivos p/ não-IPv4 — layout deve bater com o eBPF (maps.rs).
+    pub src_ip6: [u8; 16],
+    pub is_ipv6: u8,
 }
 
 #[repr(C)]
@@ -148,6 +151,13 @@ pub async fn net_reader(
     let mut empty_streak = 0u32;
     let mut drops_at_window = ring_diag::drop(&drop_counts, 0);
 
+    // Correlator de spoofing ARP: para cada IP (SPA) guardamos a MAC que o
+    // anunciou. Se um mesmo IP for anunciado por MACs diferentes em pouco
+    // tempo = possível spoofing (rota/proxy malicioso). Estado vivo entre
+    // pacotes; evicta entradas velhas (30s) para não acumular.
+    use std::collections::HashMap;
+    let mut arp_claims: HashMap<u32, ([u8; 6], std::time::Instant)> = HashMap::new();
+
     loop {
         // ---- Fase de drenagem: consome TUDO que estiver no ring de uma vez.
         let mut drained = false;
@@ -178,6 +188,63 @@ pub async fn net_reader(
                         }
                     }
                 }
+            }
+
+            // ---- Eventos IPv6 (is_ipv6==1): visibilidade sem blocagem de
+            // endereço (os maps de bloqueio são IPv4-u32). Encaminha ao decisor
+            // para log + heurística; o eBPF já preenche o reason (scan/redirect).
+            if ev.is_ipv6 == 1 {
+                let obs = match ev.reason {
+                    5 => crate::NetObservation::SuspiciousPayload,
+                    7 => crate::NetObservation::Ipv6Redirect,
+                    8 => crate::NetObservation::NonIpv4,
+                    x => crate::NetObservation::Unknown(x),
+                };
+                log::debug!(
+                    "IPv6 proto={} porta={} reason={:?} src={}",
+                    ev.proto,
+                    ev.dst_port,
+                    obs,
+                    hex6(&ev.src_ip6)
+                );
+                if ev.reason != 8 {
+                    try_send_threat(&tx, ThreatEvent::Ipv6Net {
+                        src: ev.src_ip6,
+                        dst_port: ev.dst_port,
+                        proto: ev.proto,
+                        reason: obs,
+                    });
+                }
+                continue;
+            }
+
+            // ---- Respostas ARP (reason==6): correlaciona MAC/IP p/ detectar
+            // spoofing. O eBPF põe o SPA em src_ip e o sender-MAC no payload(6B).
+            if ev.reason == 6 {
+                let spa = ev.src_ip;
+                let mut mac = [0u8; 6];
+                let plen = ev.payload.len().min(6);
+                mac[..plen].copy_from_slice(&ev.payload[..plen]);
+                let now = std::time::Instant::now();
+                let changed = match arp_claims.get(&spa) {
+                    Some((prev, _)) => prev != &mac,
+                    None => false,
+                };
+                if arp_claims.len() > 512 {
+                    arp_claims.retain(|_, (_, t)| {
+                        now.duration_since(*t) < std::time::Duration::from_secs(30)
+                    });
+                }
+                arp_claims.insert(spa, (mac, now));
+                if changed {
+                    log::warn!(
+                        "🛡 ARP SPOOF: IP {} anunciado por MAC divergente {}",
+                        std::net::Ipv4Addr::from(spa),
+                        fmt_mac(&mac)
+                    );
+                    try_send_threat(&tx, ThreatEvent::ArpSpoof { spa, mac });
+                }
+                continue;
             }
 
             // Fingerprinting TLS/JA3 para C2 criptografado (ClientHello na mão).
@@ -455,4 +522,24 @@ impl DpiAnalyzer {
 
         None
     }
+}
+
+/// Formata uma origem IPv6 de 16 bytes como string (grupos hex de 16-bit).
+fn hex6(addr: &[u8; 16]) -> String {
+    let mut out = String::new();
+    for (i, chunk) in addr.chunks(2).enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push_str(&format!("{:02x}{:02x}", chunk[0], chunk[1]));
+    }
+    out
+}
+
+/// Formata um MAC de 6 bytes como aa:bb:cc:dd:ee:ff.
+fn fmt_mac(mac: &[u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
 }

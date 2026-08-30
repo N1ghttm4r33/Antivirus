@@ -43,6 +43,60 @@ pub fn set_not_dumpable() -> bool {
     }
 }
 
+/// Números de capabilities do Linux (estável UAPI, `uapi/linux/capability.h`).
+/// O libc recente removeu as constantes `CAP_*`; definimos numericamente.
+mod caps {
+    pub const SYS_BOOT: u64 = 22;
+    pub const SYS_MODULE: u64 = 16;
+    pub const SYS_RAWIO: u64 = 17;
+    pub const MKNOD: u64 = 27;
+    pub const SYS_PTRACE: u64 = 19;
+    pub const SYSLOG: u64 = 34;
+    pub const WAKE_ALARM: u64 = 35;
+    pub const BLOCK_SUSPEND: u64 = 36;
+    pub const SYS_RESOURCE: u64 = 24;
+    pub const SYS_NICE: u64 = 23;
+}
+
+/// Drop do **bounding set** de capabilities que o antivírus nunca precisa.
+/// Irreversível e permanente: mesmo um atacante com a nossa memória não
+/// consegue re-ganhar estas capabilities depois (nem via root dentro do
+/// namespace). Exige `CAP_SETPCAP`; se falhar, loga e continua (fail-open
+/// apenas para este endurecimento — não bloqueia nada crítico).
+///
+/// Nunca tocamos as que o eBPF exige: CAP_BPF(39), CAP_PERFMON(38),
+/// CAP_SYS_ADMIN(21), CAP_NET_ADMIN(12), CAP_DAC_OVERRIDE(1), CAP_SETPCAP(8).
+pub fn drop_unneeded_capabilities() {
+    let to_drop = [
+        caps::SYS_BOOT,
+        caps::SYS_MODULE,
+        caps::SYS_RAWIO,
+        caps::MKNOD,
+        caps::SYS_PTRACE,
+        caps::SYSLOG,
+        caps::WAKE_ALARM,
+        caps::BLOCK_SUSPEND,
+        caps::SYS_RESOURCE,
+        caps::SYS_NICE,
+    ];
+    let mut dropped = 0u32;
+    for &cap in &to_drop {
+        // PR_CAPBSET_DROP remove de forma permanente do bounding set.
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap) };
+        if rc == 0 {
+            dropped += 1;
+        }
+        // rc < 0 => sem privilégio/pedido inválido; ignora.
+    }
+    if dropped == to_drop.len() as u32 {
+        info!("SELF-DEFENSE: dropped {} capabilities irrelevantes do bounding set", dropped);
+    } else if dropped > 0 {
+        warn!("SELF-DEFENSE: parcial — dropped {dropped}/{} capabilities do bounding set", to_drop.len());
+    } else {
+        warn!("SELF-DEFENSE: não foi possível droppar capabilities (exige CAP_SETPCAP/root)");
+    }
+}
+
 /// Lê o campo `TracerPid:` do `/proc/self/status`. Retorna 0 quando ninguém
 /// nos anexou.
 fn read_tracer_pid() -> u32 {

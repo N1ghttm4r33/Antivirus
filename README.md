@@ -16,8 +16,8 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │  Rings: NET_EVENTS (16MB) · LSM_EVENTS (16MB) · DROP_COUNTS (per-CPU)│
 │  Maps:  AGENT_PID (self-defense) · SIGNAL_ENABLED (capacidade)       │
 │         POLICY_FLAGS (heurísticas) · TRUSTED_EXEC (isenção JIT)      │
-│         TRUST_CANARY (anti-tamper) · BLOCKLIST · FLOW_BLOCK          │
-│         EXEC_DECISION_MAP                                            │
+│         TRUST_CANARY (anti-tamper) · SUSPICIOUS_PORTS (C2 data-driven)│
+│         BLOCKLIST · FLOW_BLOCK · EXEC_DECISION_MAP                   │
 └──────────────────────────────┬──────────────────────────────────────┘
                                │ ringbuf (mmap)
 ┌────────────────────────── USERSPACE (tokio) ────────────────────────┐
@@ -41,7 +41,7 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 | `antivirus-common` | Compartilhado | Structs compartilhados (LsmEventBin, NetEvent, FlowKey, bindings) e constantes de política (`POLICY_KILL_*`). |
 
 ## 🔍 Detecção
-- **Rede (XDP + ring NET):** bloqueio de IP via BloomFilter (AbuseIPDB), reputação de IP (variância de TTL, bursts, port scan), bloqueio fino por fluxo (`FLOW_BLOCK`), detecção de DNS malicioso (URLhaus → BloomFilter), fingerprint TLS **JA3** para C2.
+- **Rede (XDP + ring NET):** bloqueio de IP via BloomFilter (AbuseIPDB), reputação de IP (variância de TTL, bursts, port scan), bloqueio fino por fluxo (`FLOW_BLOCK`), detecção de DNS malicioso (URLhaus → BloomFilter), fingerprint TLS **JA3** para C2, e **cobertura não-IPv4**: análise de **IPv6** (port-scan TCP, ICMPv6 redirect `REASON_ICMPV6_REDIRECT`, payload grande/malformado), **ARP** com correlator de **spoofing de MAC/IP** no userspace (um mesmo IP anunciado por MACs divergentes → alerta `ArpSpoof`), além de UDP/ICMPv6 heurísticas. Limitação honesta: a **blocagem de endereço** (BLOCKLIST/TEMP_BLOCK/FLOW_BLOCK) é IPv4-`u32`; para IPv6 hoje entregamos **análise + visibilidade** (carrega `src_ip6` de 128-bit no evento), não bloco por endereço.
 - **Payload (net_scan_actor):** engine de regex (`regex::bytes::RegexSet`) com 40+ regras — reverse shell, command injection, web attack/SQLi, crypto mining, CVEs (Log4Shell, Shellshock, Spring4Shell), destruição de disco — com correlação de score por fluxo (janela de 300s) e deduplicação de offset.
 - **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
 - **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
@@ -64,7 +64,7 @@ Heurísticas gated pela política (todas reportam antes de agir; o kill **nunca*
 - **RWX (`mmap_file`/`file_mprotect`):** RWX de binário **não-verificado** é observado (evento `R` com exec_key e flag de negação). Só nega/kill com `policy.kill_rwx = true` — e **mesmo armado, binário em `TRUSTED_EXEC` passa sempre**. *Por isso o default importa:* RWX é o mecanismo de todo JIT legítimo; com a heurística cega armada, Firefox/Stremio/ZapZap/Bruno/terminais GPU/JVM eram mortos silenciosamente pelo llvmpipe/SwiftShader.
 - **memfd exec (`bprm_check_security`):** execução via memfd+fexecve é sempre reportada (evento `F`, T1651); só nega com `policy.kill_memfd = true`. Tooling legítimo (containers, process-substitution, lançadores como o Firefox) é afetado quando armada.
 - **ptrace (`ptrace_access_check`):** tentativas de não-root são reportadas (evento `Q`, T1055); só nega com `policy.kill_ptrace = true` (quebra debuggers/profilers quando armada).
-- **Portas C2 (`socket_connect`):** connects para 4444/1337/4445/8888/1234/5555 são reportados (evento `J` com IP+porta); só negam com `policy.kill_c2_ports = true` (portas têm usos legítimos — adb 5555, jupyter 8888).
+- **Portas C2 (`socket_connect` + `socket_bind`):** connect/bind para portas suspeitas são reportados (evento `J` com IP+porta); só negam com `policy.kill_c2_ports = true` (portas têm usos legítimos — adb 5555, jupyter 8888). A lista é **data-driven** (`[policy].suspicious_ports` na config → map eBPF `SUSPICIOUS_PORTS`), não mais hardcoded no kernel: dá para cobrir qualquer porta adicionando-a na config, sem recompilar o eBPF.
 - **Anti-wipe (MEMZ-like):** com `features.block_dev_write = true`, o hook `file_open` nega com `-EACCES` qualquer open-para-escrita em **block device** (`dd of=/dev/sda`, `wipefs`). Mantida sempre disponível por ser específica demais para gerar falso positivo em uso normal (ferramentas de disco legítimas são impactadas; avalie antes de armar).
 - **Quarentena de binário morto (anti-respawn):** quando o `decision_engine` mata um processo, o binário dele entra em `EXEC_DECISION_MAP` com `verdict=deny` (24h, persistido em disco). Qualquer respawn morre **no kernel** em `bprm_check_security` — sem corrida. Essa é a "decisão informada" e **não** depende dos flags `[policy]` (depende apenas de `bpf_signal`).
 - **Watchdog:** se o binário morto tentar renascer ≥2× (eventos `ExecDenied`), o engine escala: mata o **pai** no `PROCESS_TREE`, coloca o binário do pai em deny persistente e emite `🚨 WATCHDOG DETECTADO` — cortando o loop de respawn na origem.

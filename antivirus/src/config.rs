@@ -110,6 +110,11 @@ pub struct PolicyConfig {
     pub kill_ptrace: bool,
     pub kill_c2_ports: bool,
     pub kill_all: bool,
+    /// Portas suspeitas de C2/movimento lateral (reportadas; e negadas se
+    /// `kill_c2_ports` estiver armado). Data-driven: o userspace popula o map
+    /// eBPF `SUSPICIOUS_PORTS` — adicionar portas aqui não exige recompilar o
+    /// kernel. Default: um conjunto típico (todas têm usos legítimos).
+    pub suspicious_ports: Vec<u16>,
 }
 
 impl Default for PolicyConfig {
@@ -121,6 +126,7 @@ impl Default for PolicyConfig {
             kill_ptrace: false,
             kill_c2_ports: false,
             kill_all: false,
+            suspicious_ports: vec![4444, 1337, 4445, 8888, 1234, 5555],
         }
     }
 }
@@ -173,6 +179,12 @@ pub struct FeatureConfig {
     pub block_dev_write: bool,
     pub yara_lazy: bool,
     pub dns_pointer_compression: bool,
+    /// Drop de capabilities irrelevantes do bounding set (defense-in-depth):
+    /// se perder o processo, o atacante não consegue re-ganhar grandes
+    /// capacidades (CAP_SYS_BOOT/PTRACE/RAWIO/...). Default OFF: é irreversível
+    /// e exige root; rode a partir do systemd depois de validar em VM/lab. Nunca
+    /// dropp as que o eBPF precisa (BPF/PERFMON/SYS_ADMIN/NET_ADMIN/DAC_OVERRIDE).
+    pub cap_drop: bool,
 }
 
 impl Default for FeatureConfig {
@@ -184,6 +196,7 @@ impl Default for FeatureConfig {
             block_dev_write: true,
             yara_lazy: true,
             dns_pointer_compression: true,
+            cap_drop: false,
         }
     }
 }
