@@ -151,3 +151,44 @@ Os programas eBPF (XDP + LSM + tracepoints) ficam ativos enquanto o processo hos
 ## 📁 Bases de dados (opcionais — modo degradado se ausentes)
 
 `data/abuseipdb-s100-30d.ipv4`, `data/urls.txt` (URLhaus), `data/cscb.csv`, `data/main/*.hdb|mdb|hsb`, `data/daily/*`.
+
+## 🔏 Integridade das fontes de dados (assinatura ed25519)
+
+O agente carrega `config.toml`, as blocklists (`data/abuseipdb-*.ipv4`, `data/urls.txt`, `data/cscb.csv`) e as regras YARA apenas após validar uma **assinatura ed25519** contra uma **chave pública embutida no binário** (`antivirus/src/integrity_pubkey.hex`). Isso impede adulteração silenciosa dessas fontes por um atacante com escrita no disco.
+
+### Pipeline de release (como assinar)
+
+1. **Gerar o par de chaves** (uma única vez; a PRIVADA **nunca** entra no repo):
+   ```shell
+   cargo build --release -p antivirus-signer
+   ./target/release/antivirus-signer keygen --output ~/.config/antivirus/sign.key
+   ```
+   O stdout imprime a **chave pública** (hex). Ela deve ir para `antivirus/src/integrity_pubkey.hex` (embutida no binário via `include_str!`). Guarde a privada fora do repositório e protegida (permissões `0600`).
+
+2. **Assinar cada fonte** no momento do release, **junto** do arquivo distribuído:
+   ```shell
+   ./target/release/antivirus-signer sign data/abuseipdb-s100-30d.ipv4 ~/.config/antivirus/sign.key
+   ./target/release/antivirus-signer sign data/urls.txt        ~/.config/antivirus/sign.key
+   ./target/release/antivirus-signer sign data/cscb.csv        ~/.config/antivirus/sign.key
+   ./target/release/antivirus-signer sign data/packers.yarc    ~/.config/antivirus/sign.key   # ou seu rules.compiled
+   ```
+   Cada comando gera `<arquivo>.sig` (64 bytes) ao lado do arquivo. **Distribua `.data + .sig` juntos** — o agente procura `<arquivo>.sig` no mesmo diretório.
+
+   > A assinatura cobre os **bytes exatos** do arquivo. Se o arquivo for regenerado/alterado, re-assine — a antiga `.sig` invalida.
+
+3. **Configurar a política** em `config.toml`:
+   ```toml
+   [integrity]
+   mode = "degraded"   # "strict" | "degraded"
+   ```
+   - `strict`: fonte sem/assinatura inválida → **recusa carregar** e loga erro crítico.
+   - `degraded`: carrega mas loga warning (sem garantia).
+
+4. **Reconstruir o binário** após trocar a chave pública embutida (a chave nova só vale em builds novos).
+
+### Notas
+
+- O próprio `config.toml` é **sempre** verificado em modo `degraded` (bootstrap): o `[integrity].mode` mora dentro do próprio arquivo, então o agente não pode recusar lê-lo antes de conhecer o modo. O modo lido passa a governar blocklists/YARA.
+- A chave privada é de titularidade única/offline (sem Sigstore/OIDC por enquanto). A verificação fica isolada em `antivirus/src/integrity.rs` (fachada única), então dá para trocar o signer/verificador (ex.: `cosign`/Sigstore) no futuro **sem** reescrever os pontos de carga.
+- No commit default `data/` é ignorada pelo `.gitignore`; assine no pipeline de release (CI/CD) a partir das fontes verificadas, não no repositório.
+

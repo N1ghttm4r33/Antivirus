@@ -600,6 +600,7 @@ pub async fn yara_actor(
     tx: mpsc::Sender<ThreatEvent>,
     cfg: crate::config::YaraConfig,
     scan_timeout: std::time::Duration,
+    integrity_mode: crate::config::IntegrityMode,
 ) -> anyhow::Result<()> {
     use std::collections::HashSet;
 
@@ -617,6 +618,9 @@ pub async fn yara_actor(
     while let Some(job) = rx.recv().await {
         // Carrega as regras sob demanda (uma única vez).
         if cached_rules.is_none() {
+            // Verificação de integridade (assinatura ed25519) das regras
+            // compiladas ANTES de desserializar/usar o conteúdo.
+            crate::integrity::verify_or(rules_path, integrity_mode)?;
             let rules_bytes = match tokio::fs::read(rules_path).await {
                 Ok(bytes) => bytes,
                 Err(err) => {

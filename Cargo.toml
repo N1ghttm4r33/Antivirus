@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["antivirus", "antivirus-common", "antivirus-ebpf"]
+members = ["antivirus", "antivirus-common", "antivirus-ebpf", "antivirus-signer"]
 default-members = ["antivirus", "antivirus-common"]
 
 [workspace.dependencies]
@@ -43,6 +43,8 @@ lief = { version = "*", default-features = false }
 lru_cache = "0.1"
 redb = "2"
 seccompiler = { version = "0.5.0", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std", "rand_core"] }
+rand_core = { version = "0.6.4", default-features = false, features = ["getrandom", "std"] }
 
 [profile.release]
 debug = 0

@@ -375,8 +375,13 @@ pub async fn net_reader(
     }
 }
 
-pub async fn load_abuseipdb(tx: tokio::sync::mpsc::Sender<BlockCmd>) -> anyhow::Result<()> {
-    let file = std::fs::File::open("data/abuseipdb-s100-30d.ipv4")?;
+pub async fn load_abuseipdb(
+    tx: tokio::sync::mpsc::Sender<BlockCmd>,
+    mode: crate::config::IntegrityMode,
+) -> anyhow::Result<()> {
+    let path = std::path::Path::new("data/abuseipdb-s100-30d.ipv4");
+    crate::integrity::verify_or(path, mode)?;
+    let file = std::fs::File::open(path)?;
     let mmap = unsafe { memmap2::Mmap::map(&file)? };
 
     for (i, line) in mmap.split(|&b| b == b'\n').enumerate() {
@@ -396,7 +401,12 @@ pub async fn load_abuseipdb(tx: tokio::sync::mpsc::Sender<BlockCmd>) -> anyhow::
     Ok(())
 }
 
-pub async fn load_urlhaus_domains(filepath: &str) -> anyhow::Result<Bloom<String>> {
+pub async fn load_urlhaus_domains(
+    filepath: &str,
+    mode: crate::config::IntegrityMode,
+) -> anyhow::Result<Bloom<String>> {
+    let path = std::path::Path::new(filepath);
+    crate::integrity::verify_or(path, mode)?;
     let mut bloom = Bloom::new_for_fp_rate_with_seed(200_000, 0.01, &[0u8; 32]).unwrap();
     let filepath = filepath.to_string();
     let bloom_result = tokio::task::spawn_blocking(move || -> anyhow::Result<Bloom<String>> {
@@ -427,7 +437,12 @@ pub async fn load_urlhaus_domains(filepath: &str) -> anyhow::Result<Bloom<String
     Ok(bloom_result)
 }
 
-pub async fn load_cscb_thumbprints(filepath: &str) -> anyhow::Result<DashSet<String>> {
+pub async fn load_cscb_thumbprints(
+    filepath: &str,
+    mode: crate::config::IntegrityMode,
+) -> anyhow::Result<DashSet<String>> {
+    let path = std::path::Path::new(filepath);
+    crate::integrity::verify_or(path, mode)?;
     let set = DashSet::new();
     let filepath = filepath.to_string();
     let set_result = tokio::task::spawn_blocking(move || -> anyhow::Result<DashSet<String>> {

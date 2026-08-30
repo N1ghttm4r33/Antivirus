@@ -42,6 +42,7 @@ url = "2.5.8"
 toml = "0.8"
 redb = { workspace = true }
 seccompiler = { workspace = true }
+ed25519-dalek = { workspace = true }
 
 [build-dependencies]
 anyhow = { workspace = true }

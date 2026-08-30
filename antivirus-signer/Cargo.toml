@@ -1,0 +1,12 @@
+[package]
+name = "antivirus-signer"
+version = "0.1.0"
+edition = "2021"
+description = "Ferramenta auxiliar para assinar fontes de dados (blocklists, YARA, config) do agente antivirus com ed25519."
+
+[dependencies]
+anyhow = { workspace = true, default-features = true }
+clap = { workspace = true, features = ["derive"] }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+rand_core = { workspace = true }

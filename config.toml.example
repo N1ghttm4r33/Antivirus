@@ -71,3 +71,17 @@ pkg_ttl_days  = 7      # TTL da confiança de binário verificado por pacote
 [seccomp]
 enable = false     # default: desabilitado. Habilite em lab/VM primeiro.
 mode = "log"       # "log" (dry-run) | "kill" (enforcement)
+
+# ---------------------------------------------------------------------------
+# Integridade das fontes de dados (assinatura ed25519)
+# ---------------------------------------------------------------------------
+# Antes de carregar config, blocklists e regras YARA, o agente valida a
+# assinatura `<arquivo>.sig` (64 bytes, gerada por `antivirus-signer sign`)
+# contra a chave pública embutida no binário.
+#   strict   -> assinatura ausente/inválida RECUSA carregar e loga erro crítico
+#   degraded -> assinatura ausente/inválida carrega mas loga warning
+# OBSERVAÇÃO: o próprio config.toml é sempre verificado em modo degraded
+# (bootstrap — o `mode` mora dentro do próprio arquivo), mas governa as demais
+# fontes. Requer que <arquivo>.sig exista ao lado de cada fonte.
+[integrity]
+mode = "degraded"  # "strict" | "degraded"

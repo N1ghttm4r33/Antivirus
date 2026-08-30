@@ -22,6 +22,7 @@ pub struct Config {
     pub allowlist_path: Option<String>,
     pub store: StoreConfig,
     pub seccomp: SeccompConfig,
+    pub integrity: IntegrityConfig,
 }
 
 impl Default for Config {
@@ -42,8 +43,38 @@ impl Default for Config {
             allowlist_path: None,
             store: StoreConfig::default(),
             seccomp: SeccompConfig::default(),
+            integrity: IntegrityConfig::default(),
         }
     }
+}
+
+/// Política de verificação de integridade (assinatura ed25519) das fontes de
+/// dados carregadas pelo agente.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct IntegrityConfig {
+    /// Modo de falha quando a assinatura está ausente ou inválida.
+    pub mode: IntegrityMode,
+}
+
+impl Default for IntegrityConfig {
+    fn default() -> Self {
+        Self {
+            // Seguro por padrão: sem assinatura, o agente opera em modo
+            // degradado (carrega mas loga warning), não quebra a inicialização.
+            mode: IntegrityMode::Degraded,
+        }
+    }
+}
+
+/// Modo de comportamento diante de uma fonte sem/variação de assinatura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrityMode {
+    /// Recusa carregar a fonte e loga erro crítico.
+    Strict,
+    /// Carrega a fonte, mas loga warning (sem garantia de integridade).
+    Degraded,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -290,9 +321,18 @@ impl Default for TrustConfig {
 impl Config {
     /// Carrega a configuração de um caminho opcional. Se `path` for `None` ou o
     /// arquivo não existir, retorna `Config::default()`.
+    ///
+    /// Integridade: o próprio `config.toml` é verificado em modo DEGRADED antes
+    /// do parse (bootstrap — o `[integrity].mode` mora dentro do próprio
+    /// arquivo e só é conhecido após lê-lo). Uma assinatura inválida loga
+    /// `warn`, mas o agente ainda sobe; o modo lido passa a governar as demais
+    /// fontes (blocklists/YARA) via `Config::integrity`.
     pub fn load(path: Option<&str>) -> anyhow::Result<Self> {
         let mut cfg = Config::default();
         if let Some(p) = path {
+            let p_path = std::path::Path::new(p);
+            // Verificação de integridade do próprio config (degraded/bootstrap).
+            crate::integrity::verify_or(p_path, crate::config::IntegrityMode::Degraded)?;
             let content = std::fs::read_to_string(p)
                 .map_err(|e| anyhow::anyhow!("falha ao ler config {p}: {e}"))?;
             cfg = toml::from_str(&content)
@@ -346,5 +386,28 @@ mod tests {
     #[test]
     fn seccomp_section_invalid_mode_rejected() {
         assert!(toml::from_str::<Config>("[seccomp]\nmode = \"banana\"\n").is_err());
+    }
+
+    #[test]
+    fn integrity_defaults_to_degraded() {
+        let cfg = Config::default();
+        assert_eq!(cfg.integrity.mode, IntegrityMode::Degraded);
+    }
+
+    #[test]
+    fn integrity_section_parses_strict() {
+        let cfg = parse("[integrity]\nmode = \"strict\"\n");
+        assert_eq!(cfg.integrity.mode, IntegrityMode::Strict);
+    }
+
+    #[test]
+    fn integrity_section_parses_degraded() {
+        let cfg = parse("[integrity]\nmode = \"degraded\"\n");
+        assert_eq!(cfg.integrity.mode, IntegrityMode::Degraded);
+    }
+
+    #[test]
+    fn integrity_section_invalid_mode_rejected() {
+        assert!(toml::from_str::<Config>("[integrity]\nmode = \"nope\"\n").is_err());
     }
 }

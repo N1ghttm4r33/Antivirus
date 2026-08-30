@@ -6,6 +6,7 @@ mod config;
 mod decision_engine;
 mod scan_engine;
 mod identity_protector;
+mod integrity;
 mod reputation;
 mod networking;
 mod posture_scanner;
@@ -450,14 +451,15 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Carrega as bases de dados dinâmicas (todas opcionais — modo degradado se ausentes)
-    let url_bloom = match load_urlhaus_domains("data/urls.txt").await {
+    let integrity_mode = cfg.integrity.mode;
+    let url_bloom = match load_urlhaus_domains("data/urls.txt", integrity_mode).await {
         Ok(b) => Some(std::sync::Arc::new(b)),
         Err(e) => {
             warn!("Falha ao carregar URLhaus (continuando sem): {e:#}");
             None
         }
     };
-    let blocked_certs = match load_cscb_thumbprints("data/cscb.csv").await {
+    let blocked_certs = match load_cscb_thumbprints("data/cscb.csv", integrity_mode).await {
         Ok(c) => Some(std::sync::Arc::new(c)),
         Err(e) => {
             warn!("Falha ao carregar CSCB (continuando sem): {e:#}");
@@ -522,8 +524,11 @@ async fn main() -> anyhow::Result<()> {
     local.run_until(async {
         // Loader do AbuseIPDB
         tokio::spawn(async move {
-            if let Err(e) = load_abuseipdb(block_tx_abuse).await {
-                log::error!("failed to load abuseipdb: {:?}", e);
+            match load_abuseipdb(block_tx_abuse, integrity_mode).await {
+                Ok(()) => {}
+                Err(e) => log::error!(
+                    "failed to load abuseipdb (integridade {integrity_mode:?}): {e:#}"
+                ),
             }
         });
 
@@ -576,6 +581,7 @@ async fn main() -> anyhow::Result<()> {
                     event_tx.clone(),
                     cfg_yara,
                     Duration::from_secs(yara_timeout),
+                    integrity_mode,
                 ).await {
                     warn!("yara actor exited: {err}");
                 }
