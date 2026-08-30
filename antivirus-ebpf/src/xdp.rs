@@ -1,6 +1,6 @@
 use aya_ebpf::programs::XdpContext;
 use aya_ebpf::helpers::bpf_ktime_get_ns;
-use crate::maps::{NetEvent, MAX_PAYLOAD, XDP_DROP, XDP_PASS, block_ip, is_temp_blocked, is_flow_blocked, record_ring_drop};
+use crate::maps::{NetEvent, MAX_PAYLOAD, XDP_DROP, XDP_PASS, block_ip, is_temp_blocked, is_flow_blocked, record_ring_drop, should_emit_throttled, EVENT_ARP_SPOOF};
 use crate::maps::{REASON_PORT_SCAN, REASON_XMAS_SCAN, REASON_SUSPICIOUS_PAYLOAD, REASON_MALFORMED, REASON_ARP_SPOOF, REASON_ICMPV6_REDIRECT};
 use network_types::{eth::{EthHdr, EtherType}, ip::{Ipv4Hdr, Ipv6Hdr}, tcp::TcpHdr, udp::UdpHdr, icmp::IcmpHdr, ip::IpProto, arp::ArpHdr};
 use core::net::Ipv4Addr;
@@ -16,7 +16,6 @@ pub const LOOPBACK_HDR_LEN: usize = 4;
 pub const IEEE8023_HDR_LEN: usize = 14;
 
 pub const TCP_HDR_LEN: usize = mem::size_of::<TcpHdr>();
-pub const UDP_HDR_LEN: usize = mem::size_of::<UdpHdr>();
 pub const ICMP_HDR_LEN: usize = mem::size_of::<IcmpHdr>();
 
 #[repr(u8)]
@@ -222,6 +221,19 @@ fn emit_ipv6_net_event(
     }
 }
 
+/// Offset do header L4 IPv4 levando em conta o IHL (options). O IHL vem em
+/// palavras de 32 bits; se vier menor que o mínimo (20 bytes / IHL=5) é
+/// cabeçalho malformado e caímos de volta no mínimo para não ler o L4 errado.
+#[inline(always)]
+unsafe fn ipv4_l4_offset(ip: *const Ipv4Hdr) -> usize {
+    let ihl = ((*ip).ihl() as usize) * 4;
+    if ihl < IPV4_HDR_LEN {
+        IPV4_HDR_LEN
+    } else {
+        ihl
+    }
+}
+
 fn process_port_scanning(
     ctx: &XdpContext,
     ip: *const Ipv4Hdr,
@@ -232,19 +244,15 @@ fn process_port_scanning(
 
     match proto {
         IpProto::Tcp => {
-            let tcp_offset = ETH_HDR_LEN + IPV4_HDR_LEN;
+            let tcp_offset = ETH_HDR_LEN + unsafe { ipv4_l4_offset(ip) };
             let tcp: *const TcpHdr = unsafe { ptr_at(ctx, tcp_offset)? };
 
             match unsafe { analyze_ports(tcp) } {
-                TcpAnomaly::SynOnly => {
-                    emit_net_event(
-                        1,
-                        ip_src,
-                        unsafe { (*tcp).dest.to_be() },
-                        proto as u8,
-                        REASON_PORT_SCAN,
-                    );
-                }
+                // SYN-only NÃO é sinalizado como scan: um único SYN (sem
+                // frequência/estado) é o handshake legítimo de qualquer conexão,
+                // e sinalizá-lo geraria FP massivo. XMAS/NULL/FIN são
+                // inequívocos e seguem sendo detectados.
+                TcpAnomaly::SynOnly => {}
                 TcpAnomaly::XmasScan | TcpAnomaly::NullScan => {
                     emit_net_event(
                         1,
@@ -269,7 +277,7 @@ fn process_port_scanning(
         }
 
         IpProto::Udp => {
-            let udp_offset = ETH_HDR_LEN + IPV4_HDR_LEN;
+            let udp_offset = ETH_HDR_LEN + unsafe { ipv4_l4_offset(ip) };
             let udp: *const UdpHdr = unsafe { ptr_at(ctx, udp_offset)? };
             let _ = unsafe { (*udp).dest.to_be() };
         }
@@ -293,14 +301,8 @@ fn analyse_icmp(ctx: &XdpContext) -> Result<u32, u32> {
     Ok(XDP_PASS)
 }
 
-fn ip_process(ctx: &XdpContext, src_ip: u32, proto: IpProto, offset: usize) -> Result<u32, u32> {
+fn ip_process(ctx: &XdpContext, src_ip: u32, proto: IpProto) -> Result<u32, u32> {
     let mut resp = Ok(XDP_PASS);
-    let l4_offset = offset + match proto {
-        IpProto::Tcp => TCP_HDR_LEN,
-        IpProto::Udp => UDP_HDR_LEN,
-        IpProto::Icmp => ICMP_HDR_LEN,
-        _ => 0,
-    };
 
     match proto {
         IpProto::Icmp => resp = analyse_icmp(&ctx),
@@ -308,14 +310,19 @@ fn ip_process(ctx: &XdpContext, src_ip: u32, proto: IpProto, offset: usize) -> R
     }
 
     if proto == IpProto::Icmp && resp == Ok(XDP_DROP) {
-        if ctx.data() + l4_offset < ctx.data_end() {
+        // Offset do payload ICMP é CONSTANTE (Ethernet + IPv4 mínimo + ICMP)
+        // de propósito: o verifier eBPF só prova acesso a pacote com offset
+        // constante — copiar com offset variável (IHL) quebraria o load em
+        // "invalid access to packet". Options IPv4 não afetam esta heurística.
+        let icmp_payload_off = ETH_HDR_LEN + IPV4_HDR_LEN + ICMP_HDR_LEN;
+        if ctx.data() + icmp_payload_off < ctx.data_end() {
             emit_net_event_with_payload(
                 ctx,
                 src_ip,
                 0,
                 proto as u8,
                 REASON_SUSPICIOUS_PAYLOAD,
-                l4_offset,
+                icmp_payload_off,
             );
         } else {
             emit_net_event(
@@ -328,41 +335,11 @@ fn ip_process(ctx: &XdpContext, src_ip: u32, proto: IpProto, offset: usize) -> R
         }
     }
 
-    let mut dst_port = 0u16;
-
-    match proto {
-        IpProto::Tcp => {
-            let tcp_offset = ETH_HDR_LEN + IPV4_HDR_LEN;
-            let tcp: *const TcpHdr = match unsafe { ptr_at(ctx, tcp_offset) } {
-                Ok(p) => p,
-                Err(_) => return resp,
-            };
-            dst_port = unsafe { (*tcp).dest.to_be() };
-        }
-        IpProto::Udp => {
-            let udp_offset = ETH_HDR_LEN + IPV4_HDR_LEN;
-            let udp: *const UdpHdr = match unsafe { ptr_at(ctx, udp_offset) } {
-                Ok(p) => p,
-                Err(_) => return resp,
-            };
-            dst_port = unsafe { (*udp).dest.to_be() };
-        }
-        _ => {}
-    }
-
-    let mut buf = [0u8; MAX_PAYLOAD];
-    let payload_len = copy_payload(ctx, offset, &mut buf);
-
-    if payload_len <= 8 {
-        emit_net_event_with_payload(
-            ctx,
-            src_ip,
-            dst_port,
-            proto as u8,
-            REASON_MALFORMED,
-            l4_offset,
-        );
-    }
+    // REMOVIDO: a heurística antiga marcava como MALFORMED qualquer L4 com
+    // payload <= 8 bytes — o que flagra SYN/NULL-ACK legítimos (payload 0),
+    // gerando falso positivo massivo. O mesmo raciocínio já está documentado
+    // no caminho IPv6. Detecção de pacote malformado real exige validação de
+    // comprimentos de header, não de tamanho de payload.
 
     resp
 }
@@ -412,15 +389,27 @@ unsafe fn parse_ipv6_l4(ctx: &XdpContext, l3: usize) -> Result<(u8, usize), ()> 
                 off += total;
             }
             FRAGMENT => {
-                // header de fragmentação é fixo (8 bytes); byte 0 = next header
+                // header de fragmentação é fixo (8 bytes); byte 0 = next header.
+                // Fragmento NÃO-inicial (fragment offset > 0) não carrega header
+                // L4 neste pacote — sem nada a analisar (proto 0 = sem L4).
                 if off + 8 > ctx.data_end() {
                     return Err(());
+                }
+                let frag_meta = u16::from_be(*ptr_at(ctx, off + 2)?);
+                // 13 bits superiores = fragment offset (em unidades de 8 bytes).
+                if (frag_meta >> 3) != 0 {
+                    return Ok((0, 0));
                 }
                 next = *ptr_at(ctx, off)?;
                 off += 8;
             }
-            NONE | ESP | AH => return Err(()), // não analisa atrás de AH/ESP
-            _ => return Ok((next, off)),       // L4 (TCP=6, UDP=17, ICMPv6=58...)
+            // NoNextHeader (59): fim legítimo da cadeia, sem L4 a analisar.
+            // Não é erro de parse — nunca deve virar DROP.
+            NONE => return Ok((0, off)),
+            // ESP/AH (criptografia/integridade): não analisamos atrás deles,
+            // mas o pacote é legítimo — optamos por não bloquear (pass).
+            ESP | AH => return Ok((0, 0)),
+            _ => return Ok((next, off)),        // L4 (TCP=6, UDP=17, ICMPv6=58...)
         }
     }
     Err(())
@@ -431,6 +420,10 @@ unsafe fn parse_ipv6_l4(ctx: &XdpContext, l3: usize) -> Result<(u8, usize), ()> 
 /// userspace carregando o endereço de origem 128-bit em `src_ip6`.
 #[inline(always)]
 unsafe fn ipv6_process(ctx: &XdpContext, src6: [u8; 16], proto: u8, l4: usize) {
+    // proto==0 (NoNextHeader) ou l4==0 (ESP/AH): sem L4 a analisar.
+    if proto == 0 || l4 == 0 {
+        return;
+    }
     // dst_port no TCP/UDP header (bytes off+2..off+4, big-endian).
     let dst_port = match proto {
         6 | 17 if l4 + 4 <= ctx.data_end() => {
@@ -471,9 +464,8 @@ unsafe fn ipv6_process(ctx: &XdpContext, src6: [u8; 16], proto: u8, l4: usize) {
         let tcp: *const TcpHdr = ptr_at(ctx, l4).unwrap_or(core::ptr::null());
         if !tcp.is_null() {
             match analyze_ports(tcp) {
-                TcpAnomaly::SynOnly => {
-                    emit_ipv6_net_event(ctx, 1, src6, dst_port, proto, REASON_PORT_SCAN, l4);
-                }
+                // Mesmo critério do IPv4: SYN-only é handshake legítimo (FP).
+                TcpAnomaly::SynOnly => {}
                 TcpAnomaly::XmasScan | TcpAnomaly::NullScan => {
                     emit_ipv6_net_event(ctx, 1, src6, dst_port, proto, REASON_XMAS_SCAN, l4);
                 }
@@ -505,6 +497,12 @@ unsafe fn arp_process(ctx: &XdpContext, l3: usize) -> Result<(), ()> {
     let sha = (*arp).sha; // [u8;6] MAC do anunciante
     let src_ip = u32::from_be_bytes(spa);
 
+    // Rate-limit: respostas ARP são frequentes em redes locais; sem isso o
+    // ring enche e força record_ring_drop sob tráfego normal.
+    if !should_emit_throttled(EVENT_ARP_SPOOF) {
+        return Ok(());
+    }
+
     let mut event = match crate::maps::NET_EVENTS.reserve::<NetEvent>(0) {
         Some(e) => e,
         None => {
@@ -534,12 +532,21 @@ unsafe fn arp_process(ctx: &XdpContext, l3: usize) -> Result<(), ()> {
 /// análise (port-scan, ICMPv6, payload). NÃO faz blocagem de endereço (os maps
 /// de bloqueio são IPv4-u32; estender para 128-bit é refactor separado).
 #[inline(always)]
-unsafe fn xdp_ipv6(ctx: &XdpContext, l3: usize) -> Result<u32, ()> {
-    let hdr: *const Ipv6Hdr = ptr_at(ctx, l3)?;
+unsafe fn xdp_ipv6(ctx: &XdpContext, l3: usize) -> u32 {
+    // IPv6 é tratado como ANÁLISE (não-blocagem): qualquer falha de parse ou
+    // bounds aqui resulta em XDP_PASS, nunca em DROP, para não derrubar
+    // tráfego IPv6 legítimo (o `Err` do try_xdp_firewall viraria DROP).
+    let hdr: *const Ipv6Hdr = match ptr_at(ctx, l3) {
+        Ok(p) => p,
+        Err(_) => return XDP_PASS,
+    };
     let src6 = (*hdr).src_addr.in6_u.u6_addr8;
-    let (proto, l4) = parse_ipv6_l4(ctx, l3)?;
+    let (proto, l4) = match parse_ipv6_l4(ctx, l3) {
+        Ok(r) => r,
+        Err(_) => return XDP_PASS,
+    };
     ipv6_process(ctx, src6, proto, l4);
-    Ok(XDP_PASS)
+    XDP_PASS
 }
 
 /// Dispatcher ARP (não-IP/puramente L2): emite metadados das respostas ARP
@@ -569,7 +576,7 @@ pub fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     // heurística de L3/L4 — passam sem análise.
     match ether_type {
         EtherType::Ipv4 => {}
-        EtherType::Ipv6 => return unsafe { xdp_ipv6(&ctx, offset) },
+        EtherType::Ipv6 => return Ok(unsafe { xdp_ipv6(&ctx, offset) }),
         EtherType::Arp => return unsafe { xdp_arp(&ctx, offset) },
         _ => return Ok(XDP_PASS),
     }
@@ -597,9 +604,9 @@ pub fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     }
 
     // Bloqueio por fluxo: IP+porta+proto (não derruba IP inteiro).
-    // dst port fica após o header IPv4 (offset + IPV4_HDR_LEN + 2).
+    // dst port fica após o header L4 (offset + IHL*4 + 2).
     if proto as u32 == 6 || proto as u32 == 17 {
-        let port_off = ipv4off + IPV4_HDR_LEN + 2;
+        let port_off = ipv4off + unsafe { ipv4_l4_offset(ipv4hdr) } + 2;
         if ctx.data() + port_off + 2 <= ctx.data_end() {
             let dst_port_be =
                 unsafe { core::ptr::read_volatile((ctx.data() + port_off) as *const u16) };
@@ -618,7 +625,7 @@ pub fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         return Ok(XDP_DROP);
     }
 
-    let _ = ip_process(&ctx, source, proto, ipv4off + IPV4_HDR_LEN);
+    let _ = ip_process(&ctx, source, proto);
 
     Ok(XDP_PASS)
 }

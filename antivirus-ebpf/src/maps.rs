@@ -40,6 +40,8 @@ pub const LSM_EVENT_MEMFD_EXEC: u8 = b'F';
 pub const LSM_EVENT_PTRACE_BLOCK: u8 = b'Q';
 /// Connect para porta tipicamente associada a C2 (observado).
 pub const LSM_EVENT_SUSPICIOUS_CONNECT: u8 = b'J';
+/// Rate-limit de eventos ARP (respostas) emitidos pelo XDP.
+pub const EVENT_ARP_SPOOF: u8 = b'A';
 
 // Constantes de eventos de rede
 pub const REASON_PORT_SCAN: u8 = 1;
