@@ -33,10 +33,23 @@ pub struct SignatureEvent {
     pub exec_key: ExecKey,
 }
 
+/// Abre um arquivo a partir da representação em bytes do path (payload do
+/// evento eBPF), passando pela abertura SEGURA (`openat2` + `RESOLVE_NO_SYMLINKS`)
+/// para mitigar TOCTOU/symlink-swap. Path recusado/inexistente vira `Err`.
 pub fn open_file_from_u8_array_unix(array: &[u8; 256]) -> std::io::Result<File> {
     let len = array.iter().position(|&b| b == 0).unwrap_or(array.len());
-    let os_string = OsString::from_vec(array[..len].to_vec());
-    File::open(os_string)
+    let path = OsString::from_vec(array[..len].to_vec());
+    match crate::secure_open::open_read_analysis(Path::new(&path)) {
+        crate::secure_open::OpenGuard::Ok(f) => Ok(f),
+        crate::secure_open::OpenGuard::Escape { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path recusado (symlink/escape)",
+        )),
+        crate::secure_open::OpenGuard::Io => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "falha de I/O",
+        )),
+    }
 }
 
 /// Envia sem bloquear o reader no ring: se o canal downstream estiver cheio,
@@ -638,8 +651,15 @@ pub async fn yara_actor(
             log::info!("Regras YARA carregadas on-demand (primeiro job recebido).");
         }
 
-        // Limite de tamanho: pula arquivos grandes demais para o YARA.
-        let meta = match tokio::fs::metadata(&job.path).await {
+        // Abertura SEGURA (openat2 + RESOLVE_NO_SYMLINKS): evita TOCTOU/symlink-
+        // swap entre a checagem de tamanho e o mmap. Path recusado/ilegível é
+        // pulado (o threat_engine recebe o SymlinkEscape pela via do trust_gate
+        // /elif; aqui apenas não escaneia o path suspeito).
+        let file = match crate::secure_open::open_read_analysis(Path::new(&job.path)) {
+            crate::secure_open::OpenGuard::Ok(f) => f,
+            _ => continue,
+        };
+        let meta = match file.metadata() {
             Ok(m) => m,
             Err(_) => continue,
         };
@@ -650,11 +670,6 @@ pub async fn yara_actor(
             );
             continue;
         }
-
-        let file = match File::open(&job.path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
 
         // SAFETY: mmap somente-leitura de um arquivo regular já aberto; o SO
         // garante o mapeamento enquanto `file` está vivo dentro deste escopo.

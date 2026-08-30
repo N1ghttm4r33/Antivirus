@@ -57,6 +57,19 @@ flush_secs = 30     # intervalo (s) de flush periódico da reputação
 scan_on_exec = true    # roda o scan on-demand para binários não-verificados
 scan_ttl_hours = 24    # TTL da confiança de binário aprovado por scan
 pkg_ttl_days  = 7      # TTL da confiança de binário verificado por pacote
+grace_hours   = 168    # janela de grace da reputação antes de promover (7 dias)
+
+# ---------------------------------------------------------------------------
+# Re-análise periódica/aleatória de binários em execução
+# ---------------------------------------------------------------------------
+# Cobre os bins ainda em processo de verificação / não-verificados sorteando
+# uma amostra por ciclo e rodando hash+ELiF+YARA sem depender de score, e uma
+# vez por dia também re-chaca os trusteds/verificados p/ detectar tampering.
+[scan]
+periodic_enabled = true   # liga/desliga o actor
+periodic_secs    = 60     # intervalo entre ciclos de amostragem aleatória
+sample_per_cycle = 8      # máx de bins amostrados por ciclo
+daily_secs       = 86400  # intervalo da varredura completa (inclui trusteds)
 
 # ---------------------------------------------------------------------------
 # Seccomp-bpf (defense-in-depth do próprio agente)

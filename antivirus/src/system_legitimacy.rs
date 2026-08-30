@@ -180,9 +180,12 @@ pub fn verify(path: &str) -> Legitimacy {
         return Legitimacy::Unknown;
     };
 
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return Legitimacy::OwnedTampered,
+    // Leitura SEGURA (openat2 + RESOLVE_NO_SYMLINKS): verificar um symlink
+    // swap durante a checagem de integridade seria seguir um path adulterado.
+    let bytes = match crate::secure_open::read_analysis(Path::new(path), u64::MAX) {
+        Ok(Some(b)) => b,
+        // Recusado (symlink/escape) ou ilegível => tratar como tampered.
+        _ => return Legitimacy::OwnedTampered,
     };
 
     let actual = if algo == "sha256" {

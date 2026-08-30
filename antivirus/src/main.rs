@@ -22,6 +22,7 @@ mod self_defense;
 mod signature_db;
 mod system_legitimacy;
 mod store;
+mod periodic_scan;
 mod threat_engine;
 mod tls_fingerprint;
 mod trust_gate;
@@ -105,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
 
     crate::config::UPX_UNPACK_ENABLED.store(cfg.features.upx_unpack, std::sync::atomic::Ordering::Relaxed);
     crate::config::JA3_ENABLED.store(cfg.features.ja3, std::sync::atomic::Ordering::Relaxed);
+    crate::reputation::set_grace_secs((cfg.trust.grace_hours as i64) * 3600);
 
     let allowlist = crate::allowlist::Allowlist::load(cfg.allowlist_path.as_deref().map(Path::new))
         .context("falha ao carregar allowlist")?;
@@ -550,7 +552,7 @@ async fn main() -> anyhow::Result<()> {
         // TTL) e insere/renova no TRUSTED_EXEC com TTL curto.
         tokio::spawn(trust_scan_actor(
             cfg.trust.scan_on_exec,
-            db,
+            db.clone(),
             cfg.yara.clone(),
             allowlist.clone(),
             trusted_exec.clone(),
@@ -565,6 +567,20 @@ async fn main() -> anyhow::Result<()> {
             trusted_pids.clone(),
             60,
             package_ttl_secs,
+        ));
+        // Re-análise periódica/aleatória: cobre bins ainda em processo de
+        // verificação / não-verificados (sorteio por ciclo) e, uma vez por dia,
+        // re-chaca inclusive os trusteds/verificados (detecção de tampering).
+        tokio::spawn(crate::periodic_scan::periodic_reanalysis(
+            db.clone(),
+            event_tx.clone(),
+            yara_tx.clone(),
+            allowlist.clone(),
+            trusted_exec.clone(),
+            cfg.scan.periodic_secs,
+            cfg.scan.sample_per_cycle,
+            cfg.scan.daily_secs,
+            cfg.scan.periodic_enabled,
         ));
         // Hidrata reputação persistida (grace de 72h sobrevive ao reboot)
         match crate::reputation::hydrate(&store, &allowlist) {

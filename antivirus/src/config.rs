@@ -19,6 +19,7 @@ pub struct Config {
     pub scoring: ScoringConfig,
     pub features: FeatureConfig,
     pub trust: TrustConfig,
+    pub scan: ScanConfig,
     pub allowlist_path: Option<String>,
     pub store: StoreConfig,
     pub seccomp: SeccompConfig,
@@ -40,6 +41,7 @@ impl Default for Config {
             scoring: ScoringConfig::default(),
             features: FeatureConfig::default(),
             trust: TrustConfig::default(),
+            scan: ScanConfig::default(),
             allowlist_path: None,
             store: StoreConfig::default(),
             seccomp: SeccompConfig::default(),
@@ -306,6 +308,9 @@ pub struct TrustConfig {
     /// TTL (dias) da confiança de um binário verificado pelo gerenciador de
     /// pacotes. Renovado a cada uso enquanto o agente roda.
     pub pkg_ttl_days: u64,
+    /// Janela de grace (horas) da reputação: um binário recém-visto só promove
+    /// após esse tempo de uso consistente, mesmo com scan limpo. Default 168h (7d).
+    pub grace_hours: u64,
 }
 
 impl Default for TrustConfig {
@@ -314,6 +319,35 @@ impl Default for TrustConfig {
             scan_on_exec: true,
             scan_ttl_hours: 24,
             pkg_ttl_days: 7,
+            grace_hours: 168,
+        }
+    }
+}
+
+/// Configuração da re-análise periódica (e aleatória) de binários em execução.
+/// Cobre os bins ainda em processo de verificação / não-verificados (passada
+/// periódica aleatória) e, diariamente, também re-chaca os trusteds/verificados
+/// para detectar troca de binário (tampering).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ScanConfig {
+    /// Liga/desliga o actor de re-análise periódica.
+    pub periodic_enabled: bool,
+    /// Intervalo (s) entre ciclos de amostragem aleatória dos não-verificados.
+    pub periodic_secs: u64,
+    /// Qtd máxima de bins amostrados por ciclo.
+    pub sample_per_cycle: usize,
+    /// Intervalo (s) da varredura completa diária que inclui os trusteds.
+    pub daily_secs: u64,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            periodic_enabled: true,
+            periodic_secs: 60,
+            sample_per_cycle: 8,
+            daily_secs: 24 * 3600,
         }
     }
 }

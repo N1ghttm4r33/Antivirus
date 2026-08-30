@@ -66,7 +66,20 @@ impl CatTimestamps {
 }
 
 /// Janela de grace antes de promover (não auto-confia em baixado hoje).
-const NEW_GRACE_SECS: i64 = 3 * 24 * 3600; // 72h
+/// Valor padrão 7 dias; sobrescrito uma vez no boot a partir de `[trust]`
+/// `grace_hours` (ver `set_grace_secs`).
+const DEFAULT_NEW_GRACE_SECS: i64 = 7 * 24 * 3600;
+static NEW_GRACE_SECS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(DEFAULT_NEW_GRACE_SECS);
+
+/// Define a janela de grace (segundos), chamada no boot a partir do config.
+pub fn set_grace_secs(secs: i64) {
+    NEW_GRACE_SECS.store(secs.max(60), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn grace_secs() -> i64 {
+    NEW_GRACE_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Sessões (dias distintos) necessárias para promoção.
 const PROMOTE_MIN_SESSIONS: i32 = 3;
 /// Acessos benignos mínimos para promoção.
@@ -324,7 +337,7 @@ fn reassess(exe: &str, uid: u32, allow: &Allowlist) -> TrustLevel {
 
     let age_secs = now - entry.first_seen;
     if !entry.tainted
-        && age_secs >= NEW_GRACE_SECS
+        && age_secs >= grace_secs()
         && sessions >= PROMOTE_MIN_SESSIONS
         && entry.benign_accesses >= PROMOTE_MIN_ACCESSES
     {
@@ -492,14 +505,15 @@ mod tests {
         let t = now();
         let exe = "/opt/some-app/bin/run";
         let allow = Allowlist::new();
-        // baseline completo (5 dias) SEM scan: não promove — /opt pode ser malware.
-        for i in 0..5i64 {
-            let day_t = t - (4 - i) * 86400;
+        // baseline completo (9 dias, acima do grace de 7d) SEM scan: não promove —
+        // /opt pode ser malware.
+        for i in 0..9i64 {
+            let day_t = t - (8 - i) * 86400;
             record_benign(1000, exe, SensitiveCategory::Browser, day_t);
             record_benign(1000, exe, SensitiveCategory::Crypto, day_t);
         }
         assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::Probation);
-        // Após scan limpo + baseline: promove (grace 72h já cumprida).
+        // Após scan limpo + baseline: promove (grace 7d já cumprida).
         mark_scanned(exe, true, t);
         assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::Trusted);
     }

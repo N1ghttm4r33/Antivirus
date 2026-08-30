@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::File;
-use std::os::unix::ffi::OsStringExt;
 use std::sync::Arc;
 
 use bloomfilter::Bloom;
@@ -81,12 +79,6 @@ pub fn parse_hex_bytes<const N: usize>(buf: &[u8]) -> Option<[u8; N]> {
         out[i] = (hi << 4) | lo;
     }
     Some(out)
-}
-
-pub fn open_file_from_u8_array_unix(array: &[u8; 256]) -> std::io::Result<File> {
-    let len = array.iter().position(|&b| b == 0).unwrap_or(array.len());
-    let os_string = OsString::from_vec(array[..len].to_vec());
-    File::open(os_string)
 }
 
 fn read_line<'a>(mmap: &'a Mmap, offset: usize) -> &'a [u8] {

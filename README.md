@@ -25,9 +25,10 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │ lsm_reader ──► hash_actor (ClamAV .hdb/.mdb/.hsb)            ├─► decision_engine
 │                  elif_actor (certificados CSCB)              │        │
 │                  yara_actor (YARA-X, on-demand) ─────────────┘   blocklist_actor
-│ identity_protector + reputation (confiança dinâmica,             (Bloom no kernel)
+│ periodic_scan (re-análise periódica/aleatória de bins)            (Bloom no kernel)
+│ identity_protector + reputation (confiança dinâmica,             │
 │   TRUSTED_EXEC p/ isenção de JIT) · threat_engine (scoring)      │
-│ prefilter (heurística sempre-ativa) · self_defense (anti-tamper) │
+│ secure_open (openat2 anti-TOCTOU/symlink-swap) · prefilter        │
 │ posture_scanner · binary_analysis                                │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -46,10 +47,15 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 - **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
 - **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
 - **Postura:** varredura periódica (5 min) de unidades systemd suspeitas, cron, lockdown de kernel, com severidades CRITICAL/WARNING/INFO.
-- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus), **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint) e **confiança por ancestralidade** (filhos de processo confiável — como `Web Content`/`DOM Worker`/`Isolated Web Co` do Firefox — herdam a confiança via mapa `TRUSTED_PID`, resolvendo o caso de processos forkados que nunca geram evento de exec). O acesso via `/dev/dri` (GPU de renderização) **não** é mais escalado como hardware sensível — corrige um falso positivo em que o Firefox/GPU era marcado por uso legítimo. Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
+- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus), **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo configurável, default **7 dias** via `[trust].grace_hours` — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint) e **confiança por ancestralidade** (filhos de processo confiável — como `Web Content`/`DOM Worker`/`Isolated Web Co` do Firefox — herdam a confiança via mapa `TRUSTED_PID`, resolvendo o caso de processos forkados que nunca geram evento de exec). O acesso via `/dev/dri` (GPU de renderização) **não** é mais escalado como hardware sensível — corrige um falso positivo em que o Firefox/GPU era marcado por uso legítimo. Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
 - **Persistência durável (redb):** decisões (`DenyExec`/`AllowExec`/`BlockIP`/`BlockFlow`), reputação de binários e sessões de usuário são persistidos em `/var/lib/antivirus/state.redb` (KV embutido, ACID, crash-safe). No boot, o agente hidrata o estado: a "grace" de 72h não mais zera a cada reinício, e binários confiáveis voltam a ser instantaneamente. O `decisions.log` em JSON-Lines foi removido (falhava silenciosamente com ENOENT). Configuração em `[store]`.
 - **Self-defense (anti-tamper):** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus. Complementarmente, `self_defense.rs` endurece o processo: `PR_SET_DUMPABLE=0` (impede leitura de `/proc/<pid>/mem` por core-dump/ptrace e vazamento de estado em memória), watchdog de `TracerPid` (alerta se algo conseguiu se anexar via ptrace), e **canário eBPF** (`TRUST_CANARY`): sentinelas `0xC0FFEE` plantadas num mapa dedicado são verificadas periodicamente — se um adversário com `CAP_BPF` alterar/zerar a política nos maps, o watchdog detecta, restaura e alerta. Filosofia: *se não foi removido pelo próprio usuário, nada deve conseguir remover/desarmar o agente* — mas nenhuma defesa userland é imune a um root legítimo; o objetivo é reduzir a superfície e avisar cedo.
 - **Pré-filtragem sempre-ativa (`prefilter.rs`):** antes de análises caras (LIEF/ELiF, YARA) e do hashing de arquivos grandes, uma amostra barata (~64KB) é lida e produz sinais: formato (ELF/PE/Mach-O/script), **entropia de Shannon**, densidade de NULs, detecção de packer (UPX) e sanidade de arquitetura ELF. Isso roteia só arquivos ELF para o analisador estrutural (economiza CPU em binários que a LIEF não entende) e alimenta o gate de confiança com heurísticas de compactação/packing *antes* do YARA confirmar.
+- **Re-análise periódica/aleatória (`periodic_scan.rs`):** o pipeline normal (hash → ELiF → YARA) roda na 1ª execução por sessão, e o YARA só dispara com score ELiF suspeito — deixando bins "em processo de verificação / não-verificados" sem cobertura completa e os trusteds sem re-checagem. Este actor cobre as duas lacunas **sem depender de score**:
+  - **Periodicamente** (default 60s), varre `/proc/*/exe`, filtra bins **não-verificados / em processo** (via `is_owned`, lookup barato) e sorteia um subconjunto aleatório por ciclo, reencaminhando cada um ao hash de assinatura, ELiF e YARA.
+  - **Uma vez por dia** (default 24h), faz varredura **completa incluindo os trusteds/pacote-verificado**, revalidando o checksum (`verify`) e re-rodando hash/ELiF/YARA para detectar **troca de binário (tampering) mesmo em binários já confiados**.
+  - Config em `[scan]` (`periodic_enabled`, `periodic_secs`, `sample_per_cycle`, `daily_secs`).
+- **Abertura segura anti-TOCTOU (`secure_open.rs`):** todas as leituras de arquivo sujeitas a manipulação (hash, YARA, ELiF, prefilter, `verify` de checksum e dono por `openat2`) passam por `openat2(2)` com `RESOLVE_NO_SYMLINKS` (+ `RESOLVE_BENEATH` para paths relativos), recusando **qualquer symlink/escape** — mitigando o **symlink swap / TOCTOU** em que o path é trocado entre a checagem e o uso. Path recusado gera evento `SymlinkEscape` (suspeito) em vez de seguir silenciosamente. Kernel < 5.6 cai para `open(O_NOFOLLOW)` degradado com aviso único.
 
 ## ⚡ Resposta no kernel (síncrona, sem round-trip)
 
@@ -88,6 +94,15 @@ kill_all = false
 enabled = true
 path = "/var/lib/antivirus/state.redb"
 flush_secs = 30     # intervalo de flush da reputação
+
+[trust]             # confiança de binários
+grace_hours = 168   # grace da reputação antes de promover (7 dias)
+
+[scan]              # re-análise periódica/aleatória de bins
+periodic_enabled = true
+periodic_secs = 60  # amostragem aleatória dos não-verificados
+sample_per_cycle = 8
+daily_secs = 86400  # varredura completa diária (inclui trusteds)
 ```
 
 Modo agressivo (lab/CTF, quebra JIT desktop conscientemente):
