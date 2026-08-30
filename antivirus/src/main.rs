@@ -9,11 +9,13 @@ mod identity_protector;
 mod reputation;
 mod networking;
 mod posture_scanner;
+mod prefilter;
 mod proc_info;
 mod runtime;
 mod ring_diag;
 mod scoring;
 mod security;
+mod self_defense;
 mod signature_db;
 mod system_legitimacy;
 mod store;
@@ -208,6 +210,20 @@ async fn main() -> anyhow::Result<()> {
         if cfg.features.block_dev_write {
             info!("Anti-wipe armado: escrita em block device é negada no kernel");
         }
+    }
+
+    // Autoproteção do agente (tamper): PR_SET_DUMPABLE=0 + watchdog de
+    // TracerPid + canário no mapa TRUST_CANARY contra CAP_BPF.
+    match ebpf.take_map("TRUST_CANARY") {
+        Some(m) => {
+            match aya::maps::Array::try_from(m) {
+                Ok(arr) => {
+                    crate::self_defense::init_self_defense(arr);
+                }
+                Err(e) => warn!("SELF-DEFENSE: falha ao abrir TRUST_CANARY: {e}"),
+            }
+        }
+        None => warn!("SELF-DEFENSE: mapa TRUST_CANARY ausente — canário desativado"),
     }
 
     let lsm_hooks = [

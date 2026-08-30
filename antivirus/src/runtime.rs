@@ -177,7 +177,7 @@ pub async fn hash_actor(
             }
         }
 
-        let read_result: Option<([u8; 32], [u8; 20], [u8; 16], u64)> =
+        let read_result: Option<([u8; 32], [u8; 20], [u8; 16], u64, bool)> =
             tokio::task::spawn_blocking(move || {
                 use sha1::Sha1;
 
@@ -200,25 +200,34 @@ pub async fn hash_actor(
                 let sha256: [u8; 32] = Sha256::digest(&buffer).into();
                 let sha1: [u8; 20] = Sha1::digest(&buffer).into();
                 let md5: [u8; 16] = md5::compute(&buffer).into();
-                Some((sha256, sha1, md5, meta.len()))
+                // Pré-filtragem barata (sempre roda): só o parse ELF/LIEF entende
+                // ELF; mandar arquivos não-ELF (texto/log/config/PE/Mach-O) ao
+                // `elif_actor` é trabalho perdido. O hash ainda é feito p/ a base
+                // de assinaturas — isto só roteia a análise estrutural cara.
+                let is_elf = crate::prefilter::analyze(&buffer).is_elf();
+                Some((sha256, sha1, md5, meta.len(), is_elf))
             })
             .await
             .unwrap_or(None);
 
-        let Some((sha256, sha1, md5, size)) = read_result else { continue; };
+        let Some((sha256, sha1, md5, size, is_elf)) = read_result else { continue; };
 
         if !seen_cache.insert(sha256) {
             continue;
         }
 
-        // Sem base de assinaturas carregada, seguimos direto para a análise ELF/PE.
+        // Sem base de assinaturas carregada, seguimos direto para a análise ELF.
+        // Pré-filtragem: só arquivos ELF passam → construct do lado userspace nunca
+        // tenta parse LIEF em arquivo que não é ELF.
         let Some(db) = db.as_ref() else {
-            let _ = lief_tx.send(ScanJob {
-                path,
-                pid,
-                uid,
-                exec_key,
-            });
+            if is_elf {
+                let _ = lief_tx.send(ScanJob {
+                    path,
+                    pid,
+                    uid,
+                    exec_key,
+                });
+            }
             continue;
         };
 
@@ -232,12 +241,14 @@ pub async fn hash_actor(
         if let Some(verdict) = db.scan(&ctx).await {
             match verdict {
                 ScanVerdict::Clean => {
-                    let _ = lief_tx.send(ScanJob {
-                        path,
-                        pid,
-                        uid,
-                        exec_key,
-                    });
+                    if is_elf {
+                        let _ = lief_tx.send(ScanJob {
+                            path,
+                            pid,
+                            uid,
+                            exec_key,
+                        });
+                    }
                 }
                 ScanVerdict::Malware { .. } => {
                     METRICS.hash_detections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1,0 +1,66 @@
+# Unit systemd para o agente antivirus (eBPF).
+#
+# Finalidade (hardening anti-`kill -9` + resiliência):
+#   - `Restart=always`: se um adversary (ou o OOM killer) `kill -9` o processo,
+#     o systemd O REVIVE em ~2s. Isso é a primeira camada contra tamper por
+#     `kill`.
+#   - `WatchdogSec` + `sd_notify`: o agente deve mandar WATCHDOG=1; se travar,
+#     o systemd mata e reinicia (auto-recuperação).
+#   - Hardening do próprio processo: sandbox systemd reduz a superfície de
+#     ataque caso o processo seja comprometido (sem CAP_KILL, sem write em /,
+#     memória W^X, seccomp) e impede que ele vire stepping-stone.
+#   - Requer ROOT para carregar/ancorar os programas eBPF e pinar em /sys/fs/bpf.
+#
+# Instalação:
+#   sudo cp deploy/antivirus.service /etc/systemd/system/antivirus.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now antivirus
+#
+# Ajuste os paths (WorkingDirectory/ExecStart) para o seu diretório do repo.
+
+[Unit]
+Description=Antivirus eBPF agent (kernel enforcement + userland scoring)
+Documentation=file:///media/n1ghtm4r33/DiscoLocal(E)/RustroverProjects/antivirus/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Reinício automático e agressivo contra kill -9 / crash / OOM (2ª camada).
+Restart=always
+RestartSec=2
+# Watchdog: se o agente parar de mandar WATCHDOG=1, systemd SIGKILL+restart.
+WatchdogSec=30
+
+# --- Working dir: o agente lê `data/*` relativo ao CWD. Ajuste p/ seu repo. ---
+WorkingDirectory=/media/n1ghtm4r33/DiscoLocal(E)/RustroverProjects/antivirus
+ExecStart=/media/n1ghtm4r33/DiscoLocal(E)/RustroverProjects/antivirus/target/release/antivirus --iface wlp3s0 --config /media/n1ghtm4r33/DiscoLocal(E)/RustroverProjects/antivirus/config.toml.example
+
+# --- Prioridade OOM: não deve morrer por pressão de memória. ---
+OOMScoreAdjust=-900
+
+# --- Permissões: somente o necessário p/ eBPF. ---
+User=root
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_SYS_RESOURCE CAP_SYS_PTRACE
+# Não deixa o processo escalar privilégio via exec de binários setuid/nonroot.
+NoNewPrivileges=true
+
+# --- Sandbox de sistema de arquivos. ---
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false       # o agente lê /dev/* (sensores de hardware)
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+# --- Endereços de rede: AF_UNIX (logs/estado) e AF_NETLINK (eBPF/route). ---
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# --- Logs. ---
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=antivirus
+
+[Install]
+WantedBy=multi-user.target

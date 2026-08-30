@@ -195,7 +195,25 @@ pub async fn trust_scan_actor(
                 }
             }
 
-            // 3) Métricas ELiF (pack / entropia / minimal loader).
+            // 3) Pré-filtragem agressiva (sempre roda): amostra barata + sinais
+            //    que corroboram/contradizem as métricas ELiF. Não é gate isolado
+            //    (UPX/alta entropia podem ser legítimos); só marca dirty quando o
+            //    sinal for forte — e ajuda o ELiF/YARA a confirmar.
+            if scan_clean {
+                if let Some(pf) = crate::prefilter::analyze_path(Path::new(&job.path)) {
+                    use crate::prefilter::Flag as PF;
+                    let strong = pf.entropy_bits >= 7.5 && pf.nul_density < 0.2;
+                    if pf.flags.contains(&PF::Packed) || strong {
+                        scan_clean = false;
+                        log::warn!(
+                            "TRUST_GATE: {} -> ScannedDirty (prefilter: entropy={:.1} nul={:.2} flags={:?})",
+                            job.path, pf.entropy_bits, pf.nul_density, pf.flags
+                        );
+                    }
+                }
+            }
+
+            // 4) Métricas ELiF (pack / entropia / minimal loader).
             if let Some(f) = crate::binary_analysis::extract_features(Path::new(&job.path)) {
                 if f.packed
                     || f.rx_high_entropy
@@ -212,7 +230,7 @@ pub async fn trust_scan_actor(
                 }
             }
 
-            // 4) YARA: qualquer match = NÃO confia.
+            // 5) YARA: qualquer match = NÃO confia.
             if scan_clean && cfg.enabled {
                 if rules.is_none() {
                     match tokio::fs::read(&rules_path).await {

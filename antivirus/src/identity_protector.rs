@@ -66,12 +66,19 @@ pub fn classify_sensitive_path(path: &str) -> Option<SensitiveCategory> {
         return Some(SensitiveCategory::Session);
     }
 
-    // Hardware Sensível
+    // Hardware Sensível.
+    // NOTA: `/dev/dri` (GPU render — /dev/dri/card*, /dev/dri/renderD*) é acesso
+    // ROTINEIRO de browser/compositor (Wayland/X11), jogos e apps gráficos; não
+    // há como distinguir render legítimo de abuso no nível do path, então NÃO é
+    // escalado como categoria sensível — senão Firefox/browser gera falso
+    // positivo ("ACESSO BLOQUEADO") em todo frame renderizado na GPU.
+    // Ficam escalados os vetores realmente privados: keylogger (input/hidraw/
+    // usb-hid) e webcam/mic (video/snd).
     if path_lower.starts_with("/dev/input")
         || path_lower.starts_with("/dev/video")
-        || path_lower.starts_with("/dev/dri")
         || path_lower.starts_with("/dev/hidraw")
         || path_lower.starts_with("/dev/usb/hid")
+        || path_lower.starts_with("/dev/snd/")
     {
         return Some(SensitiveCategory::Hardware);
     }

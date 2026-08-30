@@ -138,6 +138,14 @@ pub static mut SIGNAL_ENABLED: Array<u32> = Array::with_max_entries(1, 0);
 #[map(name = "POLICY_FLAGS")]
 pub static mut POLICY_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
 
+/// Canário anti-tamper: um adversary com CAP_BPF pode rodar `bpftool map update`
+/// e zerar/alterar nossa política (POLICY_FLAGS/SIGNAL_ENABLED) para desarmar o
+/// agente sem tocar o processo. O userspace planta um valor sentinela nesta
+/// faixa de índices e um watchdog lê periodicamente: se divergir, restaura e
+/// alerta. `max_entries(32)` dá faixa suficiente para N sentinelas separadas.
+#[map(name = "TRUST_CANARY")]
+pub static mut TRUST_CANARY: Array<u32> = Array::with_max_entries(32, 0);
+
 /// Consulta um bit específico da máscara de política. Fail-open: mapa
 /// indisponível = política desarmada (apenas observar).
 #[inline(always)]

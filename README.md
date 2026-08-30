@@ -2,6 +2,9 @@
 
 Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](https://aya-rs.dev)) para inspecionar rede e eventos de segurança **no kernel**, e um pipeline de actors em **Rust (tokio)** no userspace para detecção, scoring e resposta. Escrito 100% em Rust — kernel e userspace.
 
+> ⚠️ **STATUS: EM DESENVOLVIMENTO / EXPERIMENTAL — NÃO CONFIÁVEL EM PRODUÇÃO.**
+> Este projeto é uma prova de conceito ativa. Ele pode produzir **falsos positivos** (matar/negar processos legítimos) e **falsos negativos** (deixar passar malware). A API, a política default e o formato de estado **mudam sem aviso**. **Não** use em máquina de produção, não exponha a dados sensíveis e **não** confie nele como única camada de defesa. Os hashes de assinatura não substituem EDR/AV consolidado; o containment agressivo (`[policy] kill_*`) **quebra aplicações reais** (Firefox, JVMs, GPU/llvmpipe, debuggers) — já corrigimos alguns (ex.: GPU `/dev/dri` já não é escalation), mas outros casos podem surgir. Teste apenas em VM/lab/CTF.
+
 ## ✨ Arquitetura
 
 ```
@@ -13,7 +16,8 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │  Rings: NET_EVENTS (16MB) · LSM_EVENTS (16MB) · DROP_COUNTS (per-CPU)│
 │  Maps:  AGENT_PID (self-defense) · SIGNAL_ENABLED (capacidade)       │
 │         POLICY_FLAGS (heurísticas) · TRUSTED_EXEC (isenção JIT)      │
-│         BLOCKLIST · FLOW_BLOCK · EXEC_DECISION_MAP                   │
+│         TRUST_CANARY (anti-tamper) · BLOCKLIST · FLOW_BLOCK          │
+│         EXEC_DECISION_MAP                                            │
 └──────────────────────────────┬──────────────────────────────────────┘
                                │ ringbuf (mmap)
 ┌────────────────────────── USERSPACE (tokio) ────────────────────────┐
@@ -23,6 +27,7 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 │                  yara_actor (YARA-X, on-demand) ─────────────┘   blocklist_actor
 │ identity_protector + reputation (confiança dinâmica,             (Bloom no kernel)
 │   TRUSTED_EXEC p/ isenção de JIT) · threat_engine (scoring)      │
+│ prefilter (heurística sempre-ativa) · self_defense (anti-tamper) │
 │ posture_scanner · binary_analysis                                │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -41,9 +46,10 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 - **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
 - **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
 - **Postura:** varredura periódica (5 min) de unidades systemd suspeitas, cron, lockdown de kernel, com severidades CRITICAL/WARNING/INFO.
-- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus), **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint) e **confiança por ancestralidade** (filhos de processo confiável — como `Web Content`/`DOM Worker`/`Isolated Web Co` do Firefox — herdam a confiança via mapa `TRUSTED_PID`, resolvendo o caso de processos forkados que nunca geram evento de exec). Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
+- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus), **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint) e **confiança por ancestralidade** (filhos de processo confiável — como `Web Content`/`DOM Worker`/`Isolated Web Co` do Firefox — herdam a confiança via mapa `TRUSTED_PID`, resolvendo o caso de processos forkados que nunca geram evento de exec). O acesso via `/dev/dri` (GPU de renderização) **não** é mais escalado como hardware sensível — corrige um falso positivo em que o Firefox/GPU era marcado por uso legítimo. Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
 - **Persistência durável (redb):** decisões (`DenyExec`/`AllowExec`/`BlockIP`/`BlockFlow`), reputação de binários e sessões de usuário são persistidos em `/var/lib/antivirus/state.redb` (KV embutido, ACID, crash-safe). No boot, o agente hidrata o estado: a "grace" de 72h não mais zera a cada reinício, e binários confiáveis voltam a ser instantaneamente. O `decisions.log` em JSON-Lines foi removido (falhava silenciosamente com ENOENT). Configuração em `[store]`.
-- **Self-defense:** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus.
+- **Self-defense (anti-tamper):** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus. Complementarmente, `self_defense.rs` endurece o processo: `PR_SET_DUMPABLE=0` (impede leitura de `/proc/<pid>/mem` por core-dump/ptrace e vazamento de estado em memória), watchdog de `TracerPid` (alerta se algo conseguiu se anexar via ptrace), e **canário eBPF** (`TRUST_CANARY`): sentinelas `0xC0FFEE` plantadas num mapa dedicado são verificadas periodicamente — se um adversário com `CAP_BPF` alterar/zerar a política nos maps, o watchdog detecta, restaura e alerta. Filosofia: *se não foi removido pelo próprio usuário, nada deve conseguir remover/desarmar o agente* — mas nenhuma defesa userland é imune a um root legítimo; o objetivo é reduzir a superfície e avisar cedo.
+- **Pré-filtragem sempre-ativa (`prefilter.rs`):** antes de análises caras (LIEF/ELiF, YARA) e do hashing de arquivos grandes, uma amostra barata (~64KB) é lida e produz sinais: formato (ELF/PE/Mach-O/script), **entropia de Shannon**, densidade de NULs, detecção de packer (UPX) e sanidade de arquitetura ELF. Isso roteia só arquivos ELF para o analisador estrutural (economiza CPU em binários que a LIEF não entende) e alimenta o gate de confiança com heurísticas de compactação/packing *antes* do YARA confirmar.
 
 ## ⚡ Resposta no kernel (síncrona, sem round-trip)
 
@@ -124,6 +130,19 @@ cargo run --release --config 'target."cfg(all())".runner="sudo -E"'
 ```
 
 > O carregamento de eBPF/LSM exige root (`CAP_BPF`, `CAP_PERFMON`/`CAP_SYS_ADMIN`).
+
+## 🚦 Deploy via systemd
+
+Há um unit de referência em `deploy/antivirus.service` (experimental). Ele roda o agente como serviço com `Restart=always` + `RestartSec=2` e `WatchdogSec=30` (resiliência a `kill -9`), prioridade `OOMScoreAdjust=-900`, `ProtectSystem=strict`, `ProtectHome=true`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` e `CapabilityBoundingSet` **sem `CAP_KILL`**. **Nota:** `MemoryDenyWriteExecute` e `SystemCallFilter=~@privileged` **foram deliberadamente deixados fora** — quebram o carregamento do eBPF (syscall `bpf`) e o JIT do hyperscan.
+
+```shell
+# Ajuste ExecStart/WorkingDirectory para o caminho absoluto do binário e copie:
+sudo cp deploy/antivirus.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now antivirus
+```
+
+> ⚠️ Não há **pinning de links LSM** (a aya 0.14 — a mais recente publicada — não suporta re-adotar um `FdLink` de LSM após a morte do processo; `Lsm::from_pin` só existe no `main` não lançado). Ou seja: o unit sobrevive a `kill -9` do **processo**, mas se o **kernel** derrubar o hook (ex. driver/LSM carregado de novo), o link morre com o nosso processo. A resiliência atual é `Restart=always` + re-população de estado do redb no boot; pinning **de maps** não é usado neste ponto.
 
 ## 🧹 Desanexo
 
