@@ -14,6 +14,7 @@ mod proc_info;
 mod runtime;
 mod ring_diag;
 mod scoring;
+mod seccomp;
 mod security;
 mod self_defense;
 mod signature_db;
@@ -339,6 +340,18 @@ async fn main() -> anyhow::Result<()> {
     // consegue escalar mesmo comprometendo o processo. Irreversível; exige root.
     if cfg.features.cap_drop {
         crate::self_defense::drop_unneeded_capabilities();
+    }
+
+    // Seccomp-bpf (defense-in-depth): aplica a allowlist de syscalls ao
+    // processo TODO (TSYNC, incl. threads do tokio). Chamado APÓS o load dos
+    // programas eBPF (que exigia `bpf`). `mode` seleciona dry-run (log) ou
+    // enforcement (kill). Fail-open: se a instalação falhar, só loga e continua.
+    if cfg.seccomp.enable {
+        if let Err(e) = crate::seccomp::lock_self(cfg.seccomp.mode) {
+            warn!("SELF-DEFENSE: seccomp habilitado mas não aplicado (fail-open): {e:#}");
+        }
+    } else {
+        debug!("SELF-DEFENSE: seccomp-bpf desabilitado (cfg.seccomp.enable=false)");
     }
 
     let hyperscan_engine = NetScanEngine::new_net();

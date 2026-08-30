@@ -21,6 +21,7 @@ pub struct Config {
     pub trust: TrustConfig,
     pub allowlist_path: Option<String>,
     pub store: StoreConfig,
+    pub seccomp: SeccompConfig,
 }
 
 impl Default for Config {
@@ -40,6 +41,7 @@ impl Default for Config {
             trust: TrustConfig::default(),
             allowlist_path: None,
             store: StoreConfig::default(),
+            seccomp: SeccompConfig::default(),
         }
     }
 }
@@ -221,6 +223,44 @@ impl Default for StoreConfig {
     }
 }
 
+/// Isolation do próprio agente por seccomp-bpf (defense-in-depth contra
+/// execução de código malicioso dentro do processo, ex.: bug em
+/// binary_analysis/scan_engine). Aplicado APÓS o load dos programas eBPF.
+///
+/// Modelo: **allowlist** — as syscalls que o processo precisa em runtime são
+/// permitidas; tudo o mais cai em `mode`:
+/// - `log` (DRY-RUN, default): `SECCOMP_RET_LOG` — NÃO bloqueia, apenas loga no
+///   kernel (audit) o que seria negado. Use para validar sem quebrar produção.
+/// - `kill`: `SECCOMP_RET_KILL_PROCESS` — mata o agente se chamar syscall fora
+///   da allowlist. Ative só depois de validar em lab/log.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SeccompConfig {
+    /// Liga/desliga o filtro seccomp.
+    pub enable: bool,
+    /// `log` (dry-run, não bloqueia) ou `kill` (enforcement).
+    pub mode: SeccompMode,
+}
+
+/// Modo de ação padrão do filtro seccomp para syscalls fora da allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeccompMode {
+    /// SECCOMP_RET_LOG — loga, não bloqueia (dry-run).
+    Log,
+    /// SECCOMP_RET_KILL_PROCESS — mata o agente (enforcement).
+    Kill,
+}
+
+impl Default for SeccompConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            mode: SeccompMode::Log,
+        }
+    }
+}
+
 /// Política de confiança de binários ("desconfiar por padrão, confiar por
 /// evidência").
 #[derive(Debug, Clone, Deserialize)]
@@ -273,3 +313,38 @@ pub static UPX_UNPACK_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub static JA3_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Config {
+        toml::from_str(s).expect("toml válido")
+    }
+
+    #[test]
+    fn seccomp_defaults_to_disabled_log() {
+        let cfg = Config::default();
+        assert!(!cfg.seccomp.enable);
+        assert_eq!(cfg.seccomp.mode, SeccompMode::Log);
+    }
+
+    #[test]
+    fn seccomp_section_parses_log_mode() {
+        let cfg = parse("[seccomp]\nenable = true\nmode = \"log\"\n");
+        assert!(cfg.seccomp.enable);
+        assert_eq!(cfg.seccomp.mode, SeccompMode::Log);
+    }
+
+    #[test]
+    fn seccomp_section_parses_kill_mode() {
+        let cfg = parse("[seccomp]\nenable = true\nmode = \"kill\"\n");
+        assert!(cfg.seccomp.enable);
+        assert_eq!(cfg.seccomp.mode, SeccompMode::Kill);
+    }
+
+    #[test]
+    fn seccomp_section_invalid_mode_rejected() {
+        assert!(toml::from_str::<Config>("[seccomp]\nmode = \"banana\"\n").is_err());
+    }
+}

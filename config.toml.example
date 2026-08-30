@@ -57,3 +57,17 @@ flush_secs = 30     # intervalo (s) de flush periódico da reputação
 scan_on_exec = true    # roda o scan on-demand para binários não-verificados
 scan_ttl_hours = 24    # TTL da confiança de binário aprovado por scan
 pkg_ttl_days  = 7      # TTL da confiança de binário verificado por pacote
+
+# ---------------------------------------------------------------------------
+# Seccomp-bpf (defense-in-depth do próprio agente)
+# ---------------------------------------------------------------------------
+# Allowlist de syscalls do processo; tudo o mais cai na ação de `mode`.
+# Aplicado APOS o load dos programas eBPF. `bpf` fica permitida (o enforcement
+# atualiza mapas eBPF em runtime). Filhos (fork/exec, ex.: `upx`) herdam o
+# filtro e precisam das mesmas syscalls de I/O/memória.
+# IMPORTANTE: comece com mode="log" (dry-run, SECCOMP_RET_LOG — NÃO bloqueia,
+# apenas loga no kernel) e valide com journalctl/dmesg antes de mode="kill"
+# (SECCOMP_RET_KILL_PROCESS — mata o agente em syscall fora da lista).
+[seccomp]
+enable = false     # default: desabilitado. Habilite em lab/VM primeiro.
+mode = "log"       # "log" (dry-run) | "kill" (enforcement)
