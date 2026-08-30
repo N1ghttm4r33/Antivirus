@@ -33,3 +33,19 @@ pub const POLICY_KILL_C2_PORTS: u32 = 1 << 3;
 
 pub const POLICY_KILL_ALL: u32 =
     POLICY_KILL_RWX | POLICY_KILL_MEMFD | POLICY_KILL_PTRACE | POLICY_KILL_C2_PORTS;
+
+/// Identidade universal de processo. PIDs são reciclados pelo kernel, então
+/// `pid` sozinho NÃO identifica um processo entre observações. A dupla
+/// (pid, start_boottime) identifica a "encarnação" do processo; `pid_ns_inum`
+/// desambigua PIDs entre namespaces (containers). Resolvido no userspace via
+/// procfs (sem custo no evento do ring).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ProcessKey {
+    pub pid: u32,
+    /// Ticks desde o boot x ns/tick (monotônico; muda a cada encarnação).
+    pub start_boottime: u64,
+    /// Inode do /proc/<pid>/ns/pid (namespace).
+    pub pid_ns_inum: u32,
+    pub _pad: u32,
+}

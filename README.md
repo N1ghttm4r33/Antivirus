@@ -41,8 +41,8 @@ Sistema de defesa multicamadas para Linux que usa **eBPF** (via framework [aya](
 - **Arquivos/LSM:** hashing de arquivos contra base **ClamAV** (.hdb/.mdb/.hsb), varredura **YARA-X** (carregada on-demand, com timeout configurável), análise binária com **LIEF** (ELF/PE: seções RWX, packing, imports suspeitos), scan de memória por entropia.
 - **Integridade:** certificados roubados (**CSCB**) via thumbprint SHA-256; ELiF events.
 - **Postura:** varredura periódica (5 min) de unidades systemd suspeitas, cron, lockdown de kernel, com severidades CRITICAL/WARNING/INFO.
-- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus) e **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint). Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
-- **Resposta:** `decision_engine` decide `BlockIP` / `BlockFlow` / `KillProcess` / `DenyExec`, persiste decisões em disco (`/var/lib/antivirus/decisions.log`, diretório criado no boot) e as restaura no boot — denies restaurados recebem TTL reduzido de 1h para evitar ban permanente por falso positivo; `bpf_send_signal` é a capacidade de containment no kernel (ver seção abaixo).
+- **Confiança dinâmica de identidade (identity_protector + reputation):** o acesso a dados sensíveis (browser/crypto/sessão/hardware) não depende de listas fixas de nomes de processo. A decisão é derivada em runtime: **dono do dado** (UID do path == UID do processo; acesso cruzado entre usuários é bloqueado), **legitimidade do binário** (package-owned íntegro via dpkg/pacman/rpm, allowlist por hash SHA-256, path de sistema, build-id ELF como bônus), **baseline comportamental** (binário do próprio dono sobe de `Probation` para `Trusted` só após múltiplas sessões — grace mínimo de 72h — sem taint; tocar 3+ categorias sensíveis em janela curta marca taint) e **confiança por ancestralidade** (filhos de processo confiável — como `Web Content`/`DOM Worker`/`Isolated Web Co` do Firefox — herdam a confiança via mapa `TRUSTED_PID`, resolvendo o caso de processos forkados que nunca geram evento de exec). Um navegador/app novo instalado por qualquer método funciona sem recompilar e sem editar config; o `classify_sensitive_path` é apenas classificador de auditoria, não portão.
+- **Persistência durável (redb):** decisões (`DenyExec`/`AllowExec`/`BlockIP`/`BlockFlow`), reputação de binários e sessões de usuário são persistidos em `/var/lib/antivirus/state.redb` (KV embutido, ACID, crash-safe). No boot, o agente hidrata o estado: a "grace" de 72h não mais zera a cada reinício, e binários confiáveis voltam a ser instantaneamente. O `decisions.log` em JSON-Lines foi removido (falhava silenciosamente com ENOENT). Configuração em `[store]`.
 - **Self-defense:** o PID do agente é registrado em `AGENT_PID` e os hooks eBPF ignoram/protegem o próprio antivírus.
 
 ## ⚡ Resposta no kernel (síncrona, sem round-trip)
@@ -77,6 +77,11 @@ kill_memfd = false
 kill_ptrace = false
 kill_c2_ports = false
 kill_all = false
+
+[store]             # persistência durável (redb)
+enabled = true
+path = "/var/lib/antivirus/state.redb"
+flush_secs = 30     # intervalo de flush da reputação
 ```
 
 Modo agressivo (lab/CTF, quebra JIT desktop conscientemente):

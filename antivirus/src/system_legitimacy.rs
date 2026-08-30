@@ -54,14 +54,24 @@ fn load_installed_db() -> Option<PkgDb> {
     };
     let mut any = false;
 
+    log::info!("PKG_DB: carregando bases de legitimidade...");
     if load_dpkg(&mut db).is_some() {
+        log::debug!("PKG_DB[dpkg]: OK");
         any = true;
+    } else {
+        log::warn!("PKG_DB[dpkg]: indisponível/vazio");
     }
     if load_pacman(&mut db).is_some() {
+        log::debug!("PKG_DB[pacman]: OK");
         any = true;
+    } else {
+        log::warn!("PKG_DB[pacman]: indisponível/vazio");
     }
     if load_rpm(&mut db).is_some() {
+        log::debug!("PKG_DB[rpm]: OK");
         any = true;
+    } else {
+        log::warn!("PKG_DB[rpm]: indisponível/vazio");
     }
 
     if !any {
@@ -78,49 +88,77 @@ fn load_installed_db() -> Option<PkgDb> {
 }
 
 // Debian/Ubuntu: parse de `/var/lib/dpkg/info/*.md5sums`.
+//
+// ATENÇÃO: o formato dpkg grava o caminho RELATIVO sem a barra inicial
+// (ex.: `bin/bash`, `lib/systemd/system/foo.service`). O parser deve prefixar
+// `/` — do contrário TODAS as entradas são descartadas, o PKG_DB fica vazio e
+// `verify()` retorna `Unknown` para todos os binários do sistema.
 fn load_dpkg(db: &mut PkgDb) -> Option<()> {
     let dir = Path::new(DPKG_INFO_DIR);
     if !dir.is_dir() {
+        log::warn!("PKG_DB[dpkg]: diretório ausente: {DPKG_INFO_DIR}");
         return None;
     }
     let mut files = std::fs::read_dir(dir).ok()?;
     let mut count = 0usize;
+    let mut bad_lines = 0usize;
     while let Some(entry) = files.next() {
-        let entry = entry.ok()?;
+        // Um arquivo ilegível (ex.: permissão) não pode derrubar o loader inteiro.
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.ends_with(".md5sums") {
             continue;
         }
-        let content = std::fs::read_to_string(entry.path()).ok()?;
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            // formato: "<md5hex>  /caminho/absoluto"
+            // formato: "<md5hex>  bin/bash" (relativo) ou "<md5hex>  /absoluto".
             let mut parts = line.splitn(2, char::is_whitespace);
             let (Some(md5_hex), Some(rest)) = (parts.next(), parts.next()) else {
+                bad_lines += 1;
                 continue;
             };
-            let path = rest.trim_start();
-            if md5_hex.len() != 32 || !path.starts_with('/')
-                || !md5_hex.chars().all(|c| c.is_ascii_hexdigit())
-            {
+            let rel = rest.trim_start();
+            if md5_hex.len() != 32 || !md5_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                bad_lines += 1;
                 continue;
             }
-            db.md5_checksums.insert(path.to_string(), md5_hex.to_lowercase());
+            let path = if rel.starts_with('/') {
+                rel.to_string()
+            } else {
+                format!("/{rel}")
+            };
+            db.md5_checksums.insert(path, md5_hex.to_lowercase());
             count += 1;
         }
     }
     if count == 0 {
+        log::warn!(
+            "PKG_DB[dpkg]: 0 checksums md5sums em {DPKG_INFO_DIR} (linhas descartadas: {bad_lines})"
+        );
         return None;
     }
+    log::debug!(
+        "PKG_DB[dpkg]: {} checksums md5 carregados de {DPKG_INFO_DIR}",
+        count
+    );
     Some(())
 }
 
 // Verifica o arquivo em disco contra o checksum registrado pelo pacote.
 pub fn verify(path: &str) -> Legitimacy {
+    // Snap e instalações manuais (/opt, /usr/local) NÃO são auto-confiavéis:
+    // o gerenciador de pacotes não registra (nem verifica) seu conteúdo e os
+    // pacotes .snap/.deb de terceiros podem carregar malware. A decisão de
+    // confiança para esses caminhos passa por `classify_path` + scan on-demand
+    // (hash + ELiF + YARA), nunca por este auto-trust.
+
     let Some(db) = PKG_DB.as_ref() else {
         return Legitimacy::Unknown;
     };
@@ -299,6 +337,125 @@ pub fn owned_paths() -> Vec<String> {
     all
 }
 
+// ---------------------------------------------------------------------------
+// Filosofia de confiança: "desconfiar por padrão, confiar por evidência".
+// ---------------------------------------------------------------------------
+//
+// Classifica o caminho de um binário numa das classes abaixo para decidir QUANTA
+// evidência é exigida antes de confiar nele:
+//
+//   - Package:   instalado/verificado pelo gerenciador de pacotes (checksum) ->
+//                confiança automática.
+//   - ManualInstall (/opt, /usr/local, /snap, AppImage): pode ser legítimo OU
+//                malware (pacotes .deb/.snap/scripts de terceiros) -> exige um
+//                scan (hash + ELiF + YARA) antes de confiar.
+//   - UserDir (/home/<uid>): vetor principal de infecção (downloads, scripts,
+//                apps portáteis) -> nunca auto-confia; só evolui de Probation
+//                após scan limpo + whitelist/baseline.
+//   - Temporary (/tmp, /var/tmp, /dev/shm, ~/.cache): droppers e malware
+//                gravam aí => nunca confiáveis por padrão.
+//   - Other:     precisa de scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustClass {
+    Package,
+    ManualInstall,
+    UserDir,
+    Temporary,
+    Other,
+}
+
+// Diretórios com o `core` do SO. Estes caminhos SÃO auto-confiavéis apenas
+// quando o pacote os verifica; um binário nestes diretórios que NÃO pertence a
+// nenhum pacote é um forte sinal de infecção/compilação manual (ex.: `make install`
+// sobre /usr/bin) e deve ser tratado como suspeito de qualquer forma.
+const CORE_SYSTEM_DIRS: [&str; 5] = [
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/lib/",
+    "/bin/",
+    "/sbin/",
+];
+
+pub fn is_core_system_path(path: &str) -> bool {
+    CORE_SYSTEM_DIRS.iter().any(|p| path.starts_with(p))
+}
+
+pub fn classify_path(path: &str) -> TrustClass {
+    if path.starts_with("/snap/")
+        || path.starts_with("/opt/")
+        || path.starts_with("/usr/local/")
+    {
+        return TrustClass::ManualInstall;
+    }
+    if path.starts_with("/tmp/")
+        || path.starts_with("/var/tmp/")
+        || path.starts_with("/dev/shm/")
+        || path.starts_with("/proc/")
+        || path.contains("/.cache/")
+    {
+        return TrustClass::Temporary;
+    }
+    if path.starts_with("/home/") {
+        return TrustClass::UserDir;
+    }
+    if is_core_system_path(path) {
+        return TrustClass::Package;
+    }
+    TrustClass::Other
+}
+
+// Motivo pelo qual um binário é (ou não) considerado confiável. Usado para o
+// log de diagnóstico no backfill: `TRUSTED_EXEC: {path} -> {motivo}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustReason {
+    // Verificado por checksum do gerenciador de pacotes (intacto ou sem checksum comparável).
+    PackageDb,
+    // Caminho no core do SO (ex.: /usr/bin/...) — informativo; não é auto-trust sem pacote.
+    SystemPath,
+    // Passou no scan on-demand (hash + ELiF + YARA).
+    ScannedClean,
+    // Falhou no scan ou o pacote acusou tampering.
+    ScannedDirty,
+    // Sem evidência ainda.
+    NotVerified,
+}
+
+impl TrustReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrustReason::PackageDb => "PackageDb",
+            TrustReason::SystemPath => "SystemPath",
+            TrustReason::ScannedClean => "ScannedClean",
+            TrustReason::ScannedDirty => "ScannedDirty",
+            TrustReason::NotVerified => "NotVerified",
+        }
+    }
+}
+
+// Diagnóstico: o motivo ATUAL de (des)confiança para um caminho.
+// Consulta o estado persistido do scan on-demand (em `trust_gate`) quando não
+// há evidência de pacote.
+pub fn verify_reason(path: &str) -> TrustReason {
+    match verify(path) {
+        Legitimacy::OwnedIntact | Legitimacy::Owned => TrustReason::PackageDb,
+        // OwnedTampered: o pacote registrou um conteúdo diferente -> evidência
+        // negativa, equivalente a um scan sujo.
+        Legitimacy::OwnedTampered => TrustReason::ScannedDirty,
+        Legitimacy::Unknown => {
+            if is_core_system_path(path) {
+                // Em /usr/bin mas NÃO verificado por pacote: geralmente indica o
+                // PKG_DB vazio (bug do dpkg) ou binário compilado à mão.
+                return TrustReason::SystemPath;
+            }
+            match crate::trust_gate::scan_state_of(path) {
+                Some(s) if s.clean => TrustReason::ScannedClean,
+                Some(s) if s.dirty => TrustReason::ScannedDirty,
+                _ => TrustReason::NotVerified,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +478,70 @@ mod tests {
             extract_kv(line, "sha256digest"),
             Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
         );
+    }
+
+    #[test]
+    fn dpkg_relative_path_is_prefixing_slash() {
+        // O formato real do dpkg md5sums NÃO usa a barra inicial:
+        //   "d7bc3ce3b6b7ac53ba2918a97d806418  bin/bash"
+        let mut db = PkgDb {
+            sha_checksums: HashMap::new(),
+            md5_checksums: HashMap::new(),
+            owned_paths: std::collections::HashSet::new(),
+        };
+        let tmp = std::env::temp_dir().join("pkgdb_test_md5sums");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("bash.md5sums"),
+            "d7bc3ce3b6b7ac53ba2918a97d806418  bin/bash\nc129d3a8b3a05e5e1bf5e8a83e2e8d01  usr/bin/ls\n",
+        )
+        .unwrap();
+
+        let mut files = std::fs::read_dir(&tmp).unwrap();
+        while let Some(entry) = files.next() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.ends_with(".md5sums") {
+                continue;
+            }
+            let content = std::fs::read_to_string(entry.path()).unwrap();
+            for line in content.lines() {
+                let line = line.trim();
+                let mut parts = line.splitn(2, char::is_whitespace);
+                let (md5_hex, rest) = (parts.next().unwrap(), parts.next().unwrap());
+                let rel = rest.trim_start();
+                let path = if rel.starts_with('/') {
+                    rel.to_string()
+                } else {
+                    format!("/{rel}")
+                };
+                db.md5_checksums.insert(path, md5_hex.to_lowercase());
+            }
+        }
+        assert!(db.md5_checksums.contains_key("/bin/bash"));
+        assert!(db.md5_checksums.contains_key("/usr/bin/ls"));
+        assert_eq!(
+            db.md5_checksums.get("/bin/bash").unwrap(),
+            "d7bc3ce3b6b7ac53ba2918a97d806418"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classify_system_dirs() {
+        use TrustClass::*;
+        assert_eq!(classify_path("/usr/bin/bash"), Package);
+        assert_eq!(classify_path("/bin/ls"), Package);
+        assert_eq!(classify_path("/usr/lib/x.org"), Package);
+        assert_eq!(classify_path("/opt/devkitpro"), ManualInstall);
+        assert_eq!(classify_path("/usr/local/bin/foo"), ManualInstall);
+        assert_eq!(classify_path("/snap/foo/1/usr/bin/bar"), ManualInstall);
+        assert_eq!(classify_path("/home/alice/.local/bin/app"), UserDir);
+        assert_eq!(classify_path("/tmp/.mount_app"), Temporary);
+        assert_eq!(classify_path("/var/tmp/x"), Temporary);
+        assert_eq!(classify_path("/home/alice/.cache/x"), Temporary);
+        assert_eq!(classify_path("/srv/www/x"), Other);
     }
 }

@@ -41,6 +41,7 @@ object-pool = { version= "*", default-features = false }
 once_cell = { version = "*", default-features = false }
 lief = { version = "*", default-features = false }
 lru_cache = "0.1"
+redb = "2"
 
 [profile.release]
 debug = 0

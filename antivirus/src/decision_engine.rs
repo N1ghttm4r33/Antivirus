@@ -9,6 +9,7 @@ use crate::{
     BlockCmd, Decision, ExecDecision, ExecKey, PROCESS_TREE, ThreatEvent, METRICS,
 };
 use crate::security::{freeze_process, quarantine_file, setup_cgroup_jail};
+use crate::store::Store;
 
 const MAX_IP_CACHE: usize = 50_000;
 const MAX_FILE_CACHE: usize = 2048;
@@ -232,9 +233,9 @@ fn event_allowed(event: &ThreatEvent, allow: &crate::allowlist::Allowlist) -> bo
 
 /// Constrói o `ExecKey` do binário em execução de um PID (via /proc/<pid>/exe),
 /// usando a mesma formulação do hook `bprm_check_security` no kernel
-/// (inode/dev/size/mtime), permitindo inserir deny síncrono no
-/// EXEC_DECISION_MAP quando um processo é morto.
-fn exec_key_of_pid(pid: u32) -> Option<ExecKey> {
+/// (inode/dev/size/mtime). Public: também alimenta o backfill do
+/// TRUSTED_EXEC (processos forkados nunca geram evento de exec no kernel).
+pub fn exec_key_of_pid(pid: u32) -> Option<ExecKey> {
     use std::os::unix::fs::MetadataExt;
     let exe = format!("/proc/{pid}/exe");
     let target = std::fs::read_link(&exe).ok();
@@ -254,6 +255,7 @@ pub async fn decision_engine(
     exec_map: Arc<tokio::sync::Mutex<aya::maps::HashMap<aya::maps::MapData, ExecKey, ExecDecision>>>,
     yara_tx: tokio::sync::mpsc::Sender<crate::ScanJob>,
     allowlist: Arc<crate::allowlist::Allowlist>,
+    store: Arc<Store>,
 ) -> anyhow::Result<()> {
     if let Err(e) = setup_cgroup_jail().await {
         log::warn!("Aviso: Falha ao configurar Cgroup Jail, congelamento não funcionará: {}", e);
@@ -289,13 +291,13 @@ pub async fn decision_engine(
                 );
                 if let Some(ppid) = ppid {
                     if ppid as u32 != std::process::id() && ppid > 1 {
-                        unsafe { libc::kill(ppid as i32, libc::SIGKILL); }
+                        crate::proc_info::safe_kill(ppid as u32);
                         log::warn!(" pai {ppid} morto: respawn loop cortado na origem");
                         if let Some(pkey) = exec_key_of_pid(ppid as u32) {
                             let mut map = exec_map.lock().await;
                             let _ = insert_exec_decision(&mut map, pkey, 2);
                             drop(map);
-                            let _ = persist(&Decision::DenyExec(pkey)).await;
+                            let _ = store.save_decision(&Decision::DenyExec(pkey));
                         }
                     }
                 }
@@ -354,7 +356,7 @@ pub async fn decision_engine(
             METRICS.decisions_block_ip.fetch_add(matches!(d, Decision::BlockIP(_)) as u64, std::sync::atomic::Ordering::Relaxed);
             METRICS.decisions_kill_proc.fetch_add(matches!(d, Decision::KillProcess(_)) as u64, std::sync::atomic::Ordering::Relaxed);
 
-            let _ = persist(&d).await;
+            let _ = store.save_decision(&d);
 
             match d {
                 Decision::DenyExec(exec_key) => {
@@ -379,7 +381,11 @@ pub async fn decision_engine(
                     if pid as u32 == std::process::id() {
                         log::warn!("EVITADO auto-kill do agente (PID {pid})");
                     } else {
-                        unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+                        // Kill com proteção anti-reciclagem: aborta se o PID
+                        // mudou de encarnação (boottime divergente) desde a
+                        // observação — evita matar processo inocente que reusou
+                        // o PID. Sem observação prévia, mantém o comportamento.
+                        crate::proc_info::safe_kill(pid as u32);
                         // Anti-respawn (watchdog): coloca o binário morto em
                         // quarentena SÍNCRONA no kernel (deny 24h no
                         // EXEC_DECISION_MAP + persistência) e registra para o
@@ -389,7 +395,7 @@ pub async fn decision_engine(
                                 let mut map = exec_map.lock().await;
                                 let _ = insert_exec_decision(&mut map, key, 2);
                             }
-                            let _ = persist(&Decision::DenyExec(key)).await;
+                            let _ = store.save_decision(&Decision::DenyExec(key));
                             killed.entry(key)
                                 .and_modify(|(n, _)| *n += 1)
                                 .or_insert((1, Instant::now()));

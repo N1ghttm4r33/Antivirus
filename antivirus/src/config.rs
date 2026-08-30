@@ -18,7 +18,9 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub scoring: ScoringConfig,
     pub features: FeatureConfig,
+    pub trust: TrustConfig,
     pub allowlist_path: Option<String>,
+    pub store: StoreConfig,
 }
 
 impl Default for Config {
@@ -35,7 +37,9 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             scoring: ScoringConfig::default(),
             features: FeatureConfig::default(),
+            trust: TrustConfig::default(),
             allowlist_path: None,
+            store: StoreConfig::default(),
         }
     }
 }
@@ -84,8 +88,7 @@ impl Default for YaraConfig {
     }
 }
 
-/// Política de falha dos hooks LSM e das heurísticas de enforcement síncrono.
-///
+/// Política de falha dos hooks LSM e das heurísticas de enforcement síncrono.///
 /// `deny_on_error`: quando a checagem de um hook não consegue ler os dados do
 /// kernel (ex.: `bpf_probe_read_kernel` falha), o kernel deve bloquear
 /// (`true`, fail-closed) ou deixar passar (`false`, fail-open).
@@ -181,6 +184,52 @@ impl Default for FeatureConfig {
             block_dev_write: true,
             yara_lazy: true,
             dns_pointer_compression: true,
+        }
+    }
+}
+
+/// Configuração do armazenamento durável (redb).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StoreConfig {
+    pub enabled: bool,
+    pub path: String,
+    /// Intervalo (em segundos) para flush periódico da reputação.
+    pub flush_secs: u64,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: "/var/lib/antivirus/state.redb".into(),
+            flush_secs: 30,
+        }
+    }
+}
+
+/// Política de confiança de binários ("desconfiar por padrão, confiar por
+/// evidência").
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TrustConfig {
+    /// Roda o scan on-demand (hash + ELiF/YARA) para binários não-verificados
+    /// em /opt, /usr/local, /snap, /home etc. O custo é 1x por binário
+    /// (cacheado com TTL), não por execução.
+    pub scan_on_exec: bool,
+    /// TTL (horas) da confiança de um binário aprovado por scan on-demand.
+    pub scan_ttl_hours: u64,
+    /// TTL (dias) da confiança de um binário verificado pelo gerenciador de
+    /// pacotes. Renovado a cada uso enquanto o agente roda.
+    pub pkg_ttl_days: u64,
+}
+
+impl Default for TrustConfig {
+    fn default() -> Self {
+        Self {
+            scan_on_exec: true,
+            scan_ttl_hours: 24,
+            pkg_ttl_days: 7,
         }
     }
 }

@@ -15,14 +15,14 @@
 use once_cell::sync::Lazy;
 use dashmap::DashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::allowlist::Allowlist;
 use crate::identity_protector::SensitiveCategory;
-use crate::system_legitimacy::{verify, Legitimacy};
-use lief::elf::note::NoteBase;
+use crate::system_legitimacy::{classify_path, verify, Legitimacy, TrustClass};
 use sha2::{Digest as _, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TrustLevel {
     /// Confiável (pacote / hash / path system / estabelecido no baseline).
     Trusted,
@@ -87,6 +87,12 @@ pub struct BinReputation {
     pub benign_accesses: u32,
     pub tainted: bool,
     pub cats: CatTimestamps,
+    /// Passou no scan on-demand (hash + ELiF + YARA) — pré-requisito para
+    /// qualquer promoção de binário em /home, /opt, /snap, /usr/local.
+    pub scanned_clean: bool,
+    /// Falhou (ou foi sinalizado) em algum scan — bloqueia promoção.
+    pub scanned_dirty: bool,
+    pub scanned_at: i64,
 }
 
 impl BinReputation {
@@ -99,6 +105,9 @@ impl BinReputation {
             benign_accesses: 0,
             tainted: false,
             cats: CatTimestamps::new(),
+            scanned_clean: false,
+            scanned_dirty: false,
+            scanned_at: 0,
         }
     }
 }
@@ -126,38 +135,18 @@ fn day_index(now: i64) -> i64 {
     now / 86400
 }
 
-/// Caminho de sistema -> alta confiança (instalado por gestor/snap/opt).
+/// Caminho de sistema (core do SO) -> alta confiança. Antes `/opt`, `/snap` e
+/// `/usr/local` eram incluídos (instalação manual) — agora são tratados como
+/// "pode ser legítimo OU malware" e exigem scan on-demand antes de confiar:
+/// pacotes .deb/.snap/scripts de terceiros frequentemente caem aí.
 fn is_system_path(exe: &str) -> bool {
-    const SYS: &[&str] = &[
-        "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/bin/", "/sbin/",
-        "/opt/", "/snap/", "/usr/local/bin/", "/usr/local/sbin/",
-    ];
-    SYS.iter().any(|p| exe.starts_with(p))
+    crate::system_legitimacy::is_core_system_path(exe)
 }
 
 /// Guarda de existência: evita invocar o lief (parser C++) em arquivo
 /// inexistente/deletado — ele imprime "Can't open ..." direto no stderr.
 fn binary_readable(exe: &str) -> bool {
     std::fs::metadata(exe).map(|m| m.is_file()).unwrap_or(false)
-}
-
-/// Bônus de assinatura (build-id ELF). Não é gate.
-fn signature_bonus(exe: &str) -> bool {
-    if !binary_readable(exe) {
-        return false;
-    }
-    lief::elf::Binary::parse(exe)
-        .map(|elf| {
-            elf.notes().any(|note| {
-                matches!(
-                    note,
-                    lief::elf::Notes::Generic(n)
-                        if n.name() == "GNU"
-                            && n.get_type() == lief::elf::note::Type::GNU_BUILD_ID
-                )
-            })
-        })
-        .unwrap_or(false)
 }
 /// Sinais negativos de um binário (pack / rx-entropy / minimal loader), cacheado.
 fn negative_signals(exe: &str) -> bool {
@@ -235,6 +224,33 @@ pub fn record_benign(uid: u32, exe: &str, category: SensitiveCategory, now: i64)
     }
 }
 
+/// Registra o resultado de um scan on-demand de confiança (trust_gate).
+/// `scanned_dirty` vence `scanned_clean`: binário já sinalizado não volta a
+/// promover automaticamente sem um novo scan limpo.
+pub fn mark_scanned(exe: &str, clean: bool, now: i64) {
+    let mut entry = ENGINE
+        .bins
+        .entry(exe.to_string())
+        .or_insert_with(|| BinReputation::new(exe.to_string(), now));
+    entry.scanned_at = now;
+    if clean {
+        entry.scanned_clean = true;
+        // um scan limpo recente zera o flag de sujo anterior
+        entry.scanned_dirty = false;
+    } else {
+        entry.scanned_dirty = true;
+    }
+}
+
+/// `true` se o binário passou no scan de confiança e esse scan ainda vale.
+pub fn scanned_clean(exe: &str) -> bool {
+    ENGINE
+        .bins
+        .get(exe)
+        .map(|b| b.scanned_clean && !b.scanned_dirty)
+        .unwrap_or(false)
+}
+
 /// `true` se o binário tocou várias categorias sensíveis distintas na janela
 /// curta — sinal clássico de stealer de credenciais (cookies+chaves+sessão).
 pub fn is_multi_category(exe: &str, now: i64) -> bool {
@@ -257,16 +273,43 @@ fn reassess(exe: &str, uid: u32, allow: &Allowlist) -> TrustLevel {
         return TrustLevel::Probation;
     };
 
-    // sinais negativos estáticos marcam como "requer atenção"
-    if negative_signals(exe) {
+    let class = classify_path(exe);
+
+    // sinais negativos estáticos (pack / rx-entropy / minimal loader): um
+    // binário de PACOTE verificado não é renegado por métricas do ELF (ELF
+    // empacotado com UPX é comum em apps comerciais legítimos), mas qualquer
+    // outro em /home//opt//tmp com essas métricas exige atenção.
+    let pkg_owned = matches!(
+        verify(exe),
+        Legitimacy::OwnedIntact | Legitimacy::Owned
+    );
+    if !pkg_owned && negative_signals(exe) {
         return TrustLevel::ManualReview;
     }
-    // legitimidade forte -> Trusted imediato.
-    if strong_legit(exe, allow) || signature_bonus(exe) {
+
+    // 1) Legitimidade forte (pacote verificado / core do sistema / allowlist).
+    if strong_legit(exe, allow) {
         return TrustLevel::Trusted;
     }
 
-    // Reputação temporal do usuário.
+    // 2) Diretórios temporários: nunca confiáveis (droppers e malware correm de
+    //    /tmp//var/tmp//dev/shm/ e ~/.cache). Mesmo um scan limpo não promove.
+    if class == TrustClass::Temporary {
+        return TrustLevel::ManualReview;
+    }
+
+    // 3) Sem scan de confiança limpo, NINGUÉM promove automaticamente —
+    //    nem /home, nem /opt//usr/local//snap (pode ser malware). Sujo =>
+    //    ManualReview; sem evidência => Probation (permitido, sob observação).
+    if !entry.scanned_clean || entry.scanned_dirty {
+        if entry.scanned_dirty {
+            return TrustLevel::ManualReview;
+        }
+        return TrustLevel::Probation;
+    }
+
+    // 4) Baseline temporal do usuário (grace 72h + sessões distintas + acessos
+    //    benignos) — segunda camada, sempre APÓS o scan limpo.
     let sessions = ENGINE
         .user_sessions
         .get(&uid)
@@ -297,6 +340,104 @@ pub fn decide(exe: &str, uid: u32, allow: &Allowlist, multi_cat: bool) -> TrustL
     }
     reassess(exe, uid, allow)
 }
+
+// ---------------------------------------------------------------------------
+// Persistência (redb): hidratação + flush periódico
+// ---------------------------------------------------------------------------
+
+/// Hidrata o ENGINE a partir do store no boot.
+/// - Reputações persistidas viram entradas vivas do `bins`.
+/// - Sessões persistidas (uid,exe -> dia) alimentam `user_sessions`.
+/// - Retorna o nº de binários restaurados (para logging).
+pub fn hydrate(
+    store: &crate::store::Store,
+    allow: &Allowlist,
+) -> anyhow::Result<(usize, usize)> {
+    let reputations = store.load_reputations().unwrap_or_default();
+    let sessions = store.load_sessions().unwrap_or_default();
+
+    let mut bins_restored = 0usize;
+
+    for (exe, data) in reputations {
+        // Só re-hidrata binários que ainda são legítimos: evita restaurar
+        // reputação de binário que foi deletado/modificado desde então.
+        if !matches!(
+            verify(&exe),
+            Legitimacy::OwnedIntact | Legitimacy::Owned
+        ) && !is_system_path(&exe)
+            && !strong_legit(&exe, allow)
+        {
+            continue;
+        }
+
+        let mut entry = BinReputation::new(exe.clone(), data.first_seen);
+        entry.count_seen = data.count_seen;
+        entry.last_seen = data.last_seen;
+        entry.benign_accesses = data.benign_accesses;
+        entry.tainted = data.tainted;
+        entry.scanned_clean = data.scanned_clean;
+        entry.scanned_dirty = data.scanned_dirty;
+        entry.scanned_at = data.scanned_at;
+        ENGINE.bins.insert(exe, entry);
+        bins_restored += 1;
+    }
+
+    let mut sessions_restored = 0usize;
+    for (uid, exe, day) in sessions {
+        ENGINE
+            .user_sessions
+            .entry(uid)
+            .or_default()
+            .insert(exe, day);
+        sessions_restored += 1;
+    }
+
+    Ok((bins_restored, sessions_restored))
+}
+
+/// Task de flush periódico: serializa reputação + sessões no store.
+/// Roda em background e dorme `intervalo` segundos entre ciclos.
+pub async fn flush_periodic(
+    store: Arc<crate::store::Store>,
+    intervalo: u64,
+) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(intervalo));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+
+        let mut written = 0usize;
+        for kv in ENGINE.bins.iter() {
+            let (exe, rep) = (kv.key(), kv.value());
+            let data = crate::store::ReputationData {
+                count_seen: rep.count_seen,
+                first_seen: rep.first_seen,
+                last_seen: rep.last_seen,
+                benign_accesses: rep.benign_accesses,
+                tainted: rep.tainted,
+                scanned_clean: rep.scanned_clean,
+                scanned_dirty: rep.scanned_dirty,
+                scanned_at: rep.scanned_at,
+                level: decide(rep.exe.as_str(), 0, &Allowlist::new(), false),
+            };
+            if store.save_reputation(exe, &data).is_ok() {
+                written += 1;
+            }
+        }
+
+        // Sessões
+        for uid_kv in ENGINE.user_sessions.iter() {
+            let uid = *uid_kv.key();
+            for exe_kv in uid_kv.value().iter() {
+                let (exe, day) = (exe_kv.key(), *exe_kv.value());
+                let _ = store.save_session(uid, exe, day);
+            }
+        }
+
+        log::debug!("Store flush: {} reputacoes serializadas", written);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,9 +448,14 @@ mod tests {
     }
 
     #[test]
-    fn system_path_is_trusted() {
+    fn system_core_is_trusted_but_manual_dirs_are_not() {
+        // core do SO: auto-confiança (path).
         assert!(is_system_path("/usr/bin/mkdir"));
-        assert!(is_system_path("/opt/MyBrowser/bin/run"));
+        assert!(is_system_path("/bin/ls"));
+        // instalação manual (pode ser malware): NÃO é mais auto-confiavel.
+        assert!(!is_system_path("/opt/MyBrowser/bin/run"));
+        assert!(!is_system_path("/snap/firefox/1234/usr/bin/firefox"));
+        assert!(!is_system_path("/usr/local/bin/my-tool"));
         assert!(!is_system_path("/home/u/bin/my-tool"));
         assert!(!is_system_path("/tmp/curl-tool"));
     }
@@ -337,5 +483,46 @@ mod tests {
         record_benign(1000, exe, SensitiveCategory::Session, t);
         assert!(is_multi_category(exe, t));
         assert_eq!(decide(exe, 1000, &allow, true), TrustLevel::ManualReview);
+    }
+
+    #[test]
+    fn manual_install_requires_scan_before_promotion() {
+        let t = now();
+        let exe = "/opt/some-app/bin/run";
+        let allow = Allowlist::new();
+        // baseline completo (5 dias) SEM scan: não promove — /opt pode ser malware.
+        for i in 0..5i64 {
+            let day_t = t - (4 - i) * 86400;
+            record_benign(1000, exe, SensitiveCategory::Browser, day_t);
+            record_benign(1000, exe, SensitiveCategory::Crypto, day_t);
+        }
+        assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::Probation);
+        // Após scan limpo + baseline: promove (grace 72h já cumprida).
+        mark_scanned(exe, true, t);
+        assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::Trusted);
+    }
+
+    #[test]
+    fn temp_dir_never_promotes_even_scanned() {
+        let t = now();
+        let exe = "/tmp/clean-looking-tool";
+        let allow = Allowlist::new();
+        for i in 0..5i64 {
+            record_benign(1000, exe, SensitiveCategory::Browser, t - (4 - i) * 86400);
+        }
+        mark_scanned(exe, true, t);
+        assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::ManualReview);
+    }
+
+    #[test]
+    fn scanned_dirty_blocks_promotion() {
+        let t = now();
+        let exe = "/home/u/Downloads/sus-tool";
+        let allow = Allowlist::new();
+        for i in 0..5i64 {
+            record_benign(1000, exe, SensitiveCategory::Browser, t - (4 - i) * 86400);
+        }
+        mark_scanned(exe, false, t);
+        assert_eq!(decide(exe, 1000, &allow, false), TrustLevel::ManualReview);
     }
 }

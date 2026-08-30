@@ -9,14 +9,17 @@ mod identity_protector;
 mod reputation;
 mod networking;
 mod posture_scanner;
+mod proc_info;
 mod runtime;
 mod ring_diag;
 mod scoring;
 mod security;
 mod signature_db;
 mod system_legitimacy;
+mod store;
 mod threat_engine;
 mod tls_fingerprint;
+mod trust_gate;
 mod types;
 
 pub use types::{
@@ -48,10 +51,12 @@ use std::time::{Instant, Duration};
 
 
 use crate::scan_engine::{NetScanEngine, net_scan_actor};
-use crate::runtime::{blocklist_actor, SignatureEvent, elif_actor, hash_actor, lsm_reader, yara_actor};
+use crate::runtime::{blocklist_actor, trusted_exec_backfill, SignatureEvent, elif_actor, hash_actor, lsm_reader, yara_actor};
+use crate::trust_gate::{trust_scan_actor, TrustJob};
 use crate::signature_db::{HashPaths, HashSignatureDB};
 use crate::posture_scanner::{AlertSeverity, run_posture_scan};
 use crate::binary_analysis::print_memory_usage;
+use crate::store::Store;
 use std::sync::Arc;
 
 use std::sync::atomic::Ordering;
@@ -59,6 +64,8 @@ use log::info;
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
+
+use crate::types::ExecTrust;
 
 static IP_TO_PID: Lazy<DashMap<u32, u32>> = Lazy::new(|| {
     DashMap::new()
@@ -299,6 +306,11 @@ async fn main() -> anyhow::Result<()> {
 
     let (lsm_tx, lsm_rx) = tokio::sync::mpsc::channel::<SignatureEvent>(4096);
 
+    // Portão de confiança on-demand (hash+ELiF+YARA) p/ binários não-pacote.
+    let (trust_tx, trust_rx) = tokio::sync::mpsc::channel::<TrustJob>(2048);
+    let trust_ttl_secs = cfg.trust.scan_ttl_hours * 3600;
+    let package_ttl_secs = cfg.trust.pkg_ttl_days * 24 * 3600;
+
     let net_events = ebpf.take_map("NET_EVENTS").context("map NET_EVENTS ausente")?;
     let lsm_events = ebpf.take_map("LSM_EVENTS").context("map LSM_EVENTS ausente")?;
     let exec_events = ebpf.take_map("EXEC_DECISION_MAP").context("map EXEC_DECISION_MAP ausente")?;
@@ -308,15 +320,22 @@ async fn main() -> anyhow::Result<()> {
     let exec_decision_map: aya::maps::HashMap<_, ExecKey, ExecDecision> = aya::maps::HashMap::try_from(exec_events)?;
     let exec_decision_map = Arc::new(tokio::sync::Mutex::new(exec_decision_map));
 
-    // Mapa de binários confiáveis (ExecKey -> 1) para isenção de RWX/memfd no
-    // kernel. Opcional: sem o map no ELF, a isenção fica desativada.
-    let trusted_exec: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, u8>>>> =
+    // Mapa de binários confiáveis (ExecKey -> TrustDecision com TTL) para
+    // isenção de RWX/memfd no kernel. Opcional: sem o map no ELF, a isenção
+    // fica desativada.
+    let trusted_exec: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, ExecTrust>>>> =
         ebpf.take_map("TRUSTED_EXEC")
             .and_then(|m| aya::maps::HashMap::try_from(m).ok())
             .map(|m| Arc::new(tokio::sync::Mutex::new(m)));
     if trusted_exec.is_none() {
         warn!("map TRUSTED_EXEC ausente; isenção de RWX p/ binários de pacote desativada");
     }
+
+    // Mapa de PIDs confiáveis (para filhos herdarem confiança)
+    let trusted_pids: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, u32, u8>>>> =
+        ebpf.take_map("TRUSTED_PID")
+            .and_then(|m| aya::maps::HashMap::try_from(m).ok())
+            .map(|m| Arc::new(tokio::sync::Mutex::new(m)));
 
     // PerCPU counters de descarte em RingBuffers (0=NET,1=LSM,2=exec,3=tp fallback).
     let drop_counts_map: Option<aya::maps::PerCpuArray<MapData, u64>> =
@@ -387,6 +406,59 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Inicializa armazenamento duravel (redb) - substitui decisions.log
+    let store = if cfg.store.enabled {
+        let store_path = std::path::Path::new(&cfg.store.path);
+        match Store::open(store_path) {
+            Ok(s) => {
+                info!("Store aberto em {}", store_path.display());
+                s
+            }
+            Err(e) => {
+                warn!("Falha ao abrir store (continua sem persistencia duravel): {e}");
+                Store::open(std::path::Path::new("/tmp/antivirus_fallback.redb"))
+                    .expect("store fallback")
+            }
+        }
+    } else {
+        // Store desabilitado: abre em tmp para manter API, mas nao persiste nada
+        Store::open(std::path::Path::new("/tmp/antivirus_disabled.redb")).expect("store disabled")
+    };
+    let store = Arc::new(store);
+
+    // Restaura decisoes persistidas (pre-boot)
+    match crate::store::Store::open(std::path::Path::new(&cfg.store.path)) {
+        Ok(prev) => {
+            let decisions = prev.load_decisions().unwrap_or_default();
+            let mut restored = 0;
+            for d in &decisions {
+                match d {
+                    Decision::BlockIP(ip) => {
+                        let _ = block_tx.blocking_send(BlockCmd::Insert(*ip));
+                        restored += 1;
+                    }
+                    Decision::BlockFlow { ip, port } => {
+                        let _ = block_tx.blocking_send(BlockCmd::InsertFlow { ip: *ip, port: *port });
+                        restored += 1;
+                    }
+                    Decision::DenyExec(key) => {
+                        let mut map = exec_decision_map.lock().await;
+                        let _ = decision_engine::insert_exec_decision(&mut map, *key, 2);
+                        restored += 1;
+                    }
+                    Decision::AllowExec(key) => {
+                        let mut map = exec_decision_map.lock().await;
+                        let _ = decision_engine::insert_exec_decision(&mut map, *key, 1);
+                        restored += 1;
+                    }
+                    _ => {}
+                }
+            }
+            info!("{restored} decisoes restauradas do boot anterior");
+        }
+        Err(_) => info!("Sem store previo - primeira execucao ou persistencia desativada"),
+    }
+
     let local = tokio::task::LocalSet::new();
     local.run_until(async {
         // Loader do AbuseIPDB
@@ -400,7 +472,43 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(net_reader(net_ring, net_tx.clone(), url_bloom, drop_counts_arc.clone()));
         tokio::spawn(net_scan_actor(hyperscan_engine, net_rx, event_tx.clone()));
         tokio::spawn(lsm_reader(lsm_ring, lsm_tx.clone(), event_tx.clone(), drop_counts_arc.clone(), allowlist.clone()));
-        tokio::spawn(hash_actor(db, lsm_rx, event_tx.clone(), elif_tx.clone(), trusted_exec.clone()));
+        tokio::spawn(hash_actor(
+            db.clone(),
+            lsm_rx,
+            event_tx.clone(),
+            elif_tx.clone(),
+            trusted_exec.clone(),
+            trust_tx.clone(),
+            package_ttl_secs,
+        ));
+        // Portão de confiança on-demand: scaneia binários não-pacote (1x por
+        // TTL) e insere/renova no TRUSTED_EXEC com TTL curto.
+        tokio::spawn(trust_scan_actor(
+            cfg.trust.scan_on_exec,
+            db,
+            cfg.yara.clone(),
+            allowlist.clone(),
+            trusted_exec.clone(),
+            trust_rx,
+            trust_ttl_secs,
+        ));
+        // Backfill do TRUSTED_EXEC: cobre processos forkados (filhos do
+        // Firefox etc.) e vivos no boot; re-varre a cada 60s renovando TTLs.
+        tokio::spawn(trusted_exec_backfill(
+            trusted_exec.clone(),
+            trusted_pids.clone(),
+            60,
+            package_ttl_secs,
+        ));
+        // Hidrata reputação persistida (grace de 72h sobrevive ao reboot)
+        match crate::reputation::hydrate(&store, &allowlist) {
+            Ok((bins, sessions)) => {
+                info!("Reputacao restaurada: {} binarios, {} sessoes", bins, sessions);
+            }
+            Err(e) => warn!("Falha ao hidratar reputacao: {e}"),
+        }
+        // Flush periodico de reputacao no store
+        tokio::spawn(crate::reputation::flush_periodic(store.clone(), cfg.store.flush_secs));
         tokio::spawn(elif_actor(elif_rx, event_tx.clone(), blocked_certs));
         if cfg_yara.enabled {
             local.spawn_local(async move {
@@ -423,6 +531,7 @@ async fn main() -> anyhow::Result<()> {
             exec_decision_map,
             yara_tx,
             allowlist.clone(),
+            store.clone(),
         ));
 
         // FRENTE 3: Posture Scanner - roda a cada 5 minutos
@@ -472,6 +581,12 @@ async fn main() -> anyhow::Result<()> {
                     if !exists { pruned_pids += 1; }
                     exists
                 });
+                // Observa as identidades (boottime) no mesmo ciclo do GC: a
+                // base anti-reciclagem do proc_info::safe_kill fica atualizada
+                // também para processos que nunca geraram evento de exec.
+                for pid in PROCESS_TREE.iter().map(|kv| *kv.key()) {
+                    crate::proc_info::observe(pid);
+                }
                 
                 // Limpa mapeamentos de IP de conexões de processos que já morreram
                 IP_TO_PID.retain(|_, pid| {
@@ -493,7 +608,7 @@ async fn main() -> anyhow::Result<()> {
 
                 let (rdrops_net, rdrops_lsm, rdrops_exec) = if let Some(ref map) = *metrics_drop_map {
                     let s = |i: u32| -> u64 {
-                        map.get(&i, 0).map(|v| v.into_iter().sum::<u64>()).unwrap_or(0)
+                        map.get(&i, 0).map(|v| v.iter().sum::<u64>()).unwrap_or(0)
                     };
                     (s(0), s(1), s(2))
                 } else {

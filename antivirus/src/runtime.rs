@@ -20,6 +20,8 @@ use crate::{
 use crate::identity_protector::{process_file_open_event, FileAccessDecision};
 use crate::security::METRICS;
 use crate::signature_db::{HashSignatureDB, ScanContext, ScanVerdict};
+use crate::trust_gate::TrustJob;
+use crate::types::ExecTrust;
 
 #[derive(Debug, Clone)]
 pub struct SignatureEvent {
@@ -105,8 +107,10 @@ pub async fn hash_actor(
     tx: mpsc::Sender<ThreatEvent>,
     lief_tx: mpsc::Sender<ScanJob>,
     trusted_exec: Option<
-        std::sync::Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, u8>>>,
+        std::sync::Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, ExecTrust>>>,
     >,
+    trust_tx: mpsc::Sender<TrustJob>,
+    package_ttl_secs: u64,
 ) -> anyhow::Result<()> {
     let seen_cache = DashSet::<[u8; 32]>::new();
     // Paths já verificados como package-owned nesta sessão (evita re-verify).
@@ -127,22 +131,48 @@ pub async fn hash_actor(
             .trim_end_matches('\0')
             .to_string();
 
-        // Alimenta o TRUSTED_EXEC no kernel: binários de pacote verificado
-        // (dpkg/pacman/rpm) ganham isenção nos hooks de RWX/memfd — os JITs
-        // legítimos (V8/Electron, JVM, Mesa/llvmpipe) nunca são punidos.
+        // Alimenta o TRUSTED_EXEC no kernel (com TTL): binários de pacote
+        // verificado (dpkg/pacman/rpm) ganham isenção nos hooks de RWX/memfd —
+        // os JITs legítimos (V8/Electron, JVM, Mesa/llvmpipe) nunca são punidos.
         // Só em eventos de EXEC (kind=1), onde o exec_key é real; o evento de
         // open (kind=2) não carrega contexto de execução.
         if kind == 1 && exec_key.inode != 0 && !path.is_empty() {
-            if verified_paths.insert(path.clone()) {
-                if matches!(
-                    crate::system_legitimacy::verify(&path),
-                    crate::system_legitimacy::Legitimacy::OwnedIntact
-                        | crate::system_legitimacy::Legitimacy::Owned
-                ) {
-                    if let Some(t) = trusted_exec.as_ref() {
-                        let mut tmap = t.lock().await;
-                        let _ = tmap.insert(exec_key, 1u8, 0);
+            let owned = crate::system_legitimacy::is_owned(&path);
+            if owned {
+                // `is_owned` é barato (lookup em hashmap); o `verify` (lê +
+                // hasheia o arquivo) roda uma vez por path nesta sessão.
+                if verified_paths.insert(path.clone()) {
+                    if matches!(
+                        crate::system_legitimacy::verify(&path),
+                        crate::system_legitimacy::Legitimacy::OwnedIntact
+                            | crate::system_legitimacy::Legitimacy::Owned
+                    ) {
+                        if let Some(t) = trusted_exec.as_ref() {
+                            let mut tmap = t.lock().await;
+                            let _ = tmap.insert(
+                                exec_key,
+                                ExecTrust::trusted(package_ttl_secs),
+                                0,
+                            );
+                        }
                     }
+                }
+            } else if crate::system_legitimacy::classify_path(&path)
+                != crate::system_legitimacy::TrustClass::Temporary
+            {
+                // Não-pacote e não-temporário: enfileira o portão de confiança
+                // on-demand. O actor deduplica/renova por path (1 scan por TTL).
+                if trust_tx.try_send(TrustJob {
+                    path: path.clone(),
+                    pid,
+                    uid,
+                    exec_key,
+                })
+                .is_err()
+                {
+                    METRICS
+                        .channel_blocked
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -725,6 +755,137 @@ pub async fn elif_actor(
 
         if tx.send(ThreatEvent::ElifBinary { scan_job: ev, elif: bin_features }).await.is_err() {
             METRICS.channel_blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Backfill do `TRUSTED_EXEC`: varre `/proc/*/exe` e insere no mapa do kernel
+/// os binários de pacote verificado (dpkg/pacman/rpm).
+///
+/// Motivação: os hooks de RWX/memfd consultam `TRUSTED_EXEC` por ExecKey do
+/// binário, mas o mapa só era alimentado por eventos de **exec** — processos
+/// criados por `fork()` (todos os filhos do Firefox: `Isolated Web Co`,
+/// `DOM Worker`, `WebExtensions`) nunca geram exec e ficavam "não-verificados".
+/// Como `mm->exe_file` deles aponta para o MESMO inode do binário pai, um
+/// único insert por binário confia pai + filhos de uma vez. Também cobre
+/// processos que já estavam vivos no boot do agente.
+///
+/// TTL: a confiança expira (por padrão 7 dias para pacote) e o loop RENOVA o
+/// TTL de qualquer binário já confiado usado por um processo vivo — o binário
+/// que parar de ser usado some do mapa sozinho. Paths desconhecidos passam pelo
+/// `verify` caro apenas UMA vez por sessão (dedup `seen`) e, quando não são
+/// pacote, logam o motivo via `verify_reason` (diagnóstico).
+pub async fn trusted_exec_backfill(
+    trusted_exec: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, ExecTrust>>>>,
+    trusted_pids: Option<Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, u32, u8>>>>,
+    period_secs: u64,
+    package_ttl_secs: u64,
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(map) = trusted_exec else {
+        log::debug!("TRUSTED_EXEC indisponível; backfill desativado");
+        return;
+    };
+
+    // Dedup global de paths já avaliados (uma vez por sessão do agente).
+    let seen: DashSet<String> = DashSet::new();
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(period_secs));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+        let mut inserted = 0u32;
+        let mut renewed = 0u32;
+        let mut procs_seen = 0u32;
+
+        let dir = match std::fs::read_dir("/proc") {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Só PIDs numéricos.
+            if !name.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+                continue;
+            }
+            let exe_link = format!("/proc/{}/exe", name);
+            let Ok(target) = std::fs::read_link(&exe_link) else {
+                continue; // processo morto ou sem permissão
+            };
+            let path = target.to_string_lossy().into_owned();
+            procs_seen += 1;
+
+            // ExecKey pela MESMA fórmula do kernel (inode/dev/size/mtime).
+            let Ok(md) = std::fs::metadata(&exe_link) else {
+                continue;
+            };
+            let key = ExecKey {
+                inode: md.ino(),
+                dev: md.dev(),
+                size: md.size(),
+                mtime: md.mtime().max(0) as u64,
+            };
+
+            // Binário JÁ confiado: renova o TTL (barato, sem re-verify do
+            // arquivo). É isso que mantém processos de vida longa confiados.
+            {
+                let mut m = map.lock().await;
+                match m.get(&key, 0) {
+                    Ok(v) if v.trusted != 0 => {
+                        let _ = m.insert(key, ExecTrust::trusted(package_ttl_secs), 0);
+                        renewed += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !seen.insert(path.clone()) {
+                continue; // já avaliado nesta sessão
+            }
+
+            // Só binários de pacote (verify lê + hasheia o arquivo: caro).
+            let legit = crate::system_legitimacy::verify(&path);
+            if !matches!(
+                legit,
+                crate::system_legitimacy::Legitimacy::OwnedIntact
+                    | crate::system_legitimacy::Legitimacy::Owned
+            ) {
+                // Diagnóstico solicitado: motivo pelo qual o path NÃO entrou.
+                log::debug!(
+                    "BACKFILL DIAG: {} verify={:?} reason={} (não inserido)",
+                    path,
+                    legit,
+                    crate::system_legitimacy::verify_reason(&path).as_str()
+                );
+                continue;
+            }
+
+            if map.lock().await.insert(key, ExecTrust::trusted(package_ttl_secs), 0).is_ok() {
+                inserted += 1;
+                log::debug!(
+                    "BACKFILL TRUSTED: {} -> {} (inode={})",
+                    path,
+                    crate::system_legitimacy::verify_reason(&path).as_str(),
+                    key.inode
+                );
+            }
+            // Marca o PID como confiável para filhos herdarem confiança
+            if let Ok(pid) = name.parse::<u32>() {
+                if let Some(ref ped) = trusted_pids {
+                    let mut m = ped.lock().await;
+                    let _ = m.insert(pid, 1u8, 0);
+                }
+            }
+        }
+
+        if inserted > 0 || renewed > 0 {
+            log::info!(
+                "TRUSTED_EXEC backfill: +{inserted} novos, {renewed} renovados ({} processos varridos)",
+                procs_seen
+            );
         }
     }
 }

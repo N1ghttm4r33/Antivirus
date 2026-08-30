@@ -26,3 +26,28 @@ kill_memfd = false
 kill_ptrace = false
 kill_c2_ports = false
 kill_all = false
+
+# ---------------------------------------------------------------------------
+# Persistência durável (redb)
+# ---------------------------------------------------------------------------
+# Decisões, reputação de binários e sessões de usuário sobrevivem a reboots.
+# A "grace" de 72h da reputação não mais zera a cada reinício.
+[store]
+enabled = true
+path = "/var/lib/antivirus/state.redb"
+flush_secs = 30     # intervalo (s) de flush periódico da reputação
+
+# ---------------------------------------------------------------------------
+# Política de confiança de binários ("desconfiar por padrão, confiar por
+# evidência")
+# ---------------------------------------------------------------------------
+# - Package manager (dpkg/pacman/rpm): confiança automática via checksum.
+# - /opt, /usr/local, /snap, /home: exigem UM scan on-demand (hash + ELiF +
+#   YARA) antes de entrar no TRUSTED_EXEC do kernel (isenção de RWX/memfd).
+# - /tmp, /var/tmp, /dev/shm, ~/.cache: nunca confiados por padrão.
+# O custo do scan é 1x por binário (cacheado), e a confiança expira (TTL)
+# se o binário parar de ser usado; renova a cada execução consistente.
+[trust]
+scan_on_exec = true    # roda o scan on-demand para binários não-verificados
+scan_ttl_hours = 24    # TTL da confiança de binário aprovado por scan
+pkg_ttl_days  = 7      # TTL da confiança de binário verificado por pacote

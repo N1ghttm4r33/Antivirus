@@ -330,3 +330,46 @@ pub struct ExecDecision {
 }
 
 unsafe impl Pod for ExecDecision {}
+
+/// Valor do mapa `TRUSTED_EXEC` no kernel. `trusted` != 0 indica que o binário
+/// está aprovado; `expires_at` é o horizonte (monotônico) em que a confiança
+/// expira — o kernel deixa de considerá-lo confiável e o userspace re-executa
+/// o scan on-demand quando ele voltar a ser executado.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ExecTrust {
+    pub trusted: u8,
+    pub expires_at: u64,
+}
+
+unsafe impl Pod for ExecTrust {}
+
+impl ExecTrust {
+    pub fn trusted(ttl_secs: u64) -> Self {
+        Self {
+            trusted: 1,
+            expires_at: monotonic_ns().saturating_add(ttl_secs * 1_000_000_000),
+        }
+    }
+}
+
+/// TTL padrão (horas) para binários confiados via scan on-demand.
+pub const TRUST_SCAN_TTL_HOURS: u64 = 24;
+/// TTL (dias) para binários verificados pelo gerenciador de pacotes.
+pub const TRUST_PKG_TTL_DAYS: u64 = 7;
+
+/// `now` em nanos no relógio MONOTÔNICO — o mesmo time base de
+/// `bpf_ktime_get_ns()` no kernel. Usar wall-clock aqui criaria um mismatch
+/// após reboot/NTP, fazendo o TTL do kernel expirar na hora errada.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_MONOTONIC nunca falha em Linux.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}

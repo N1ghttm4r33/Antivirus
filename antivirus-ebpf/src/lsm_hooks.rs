@@ -10,13 +10,13 @@ use crate::maps::{LSM_EVENT_SB_MOUNT, LSM_EVENT_SETNS, LSM_EVENT_SHM_ALLOC_SECUR
 use crate::maps::{LSM_EVENT_SOCKET_BIND, LSM_EVENT_SOCKET_CONNECT, LSM_EVENT_SOCKET_CREATE};
 use crate::maps::{LSM_EVENT_TASK_FIX_SETUID, LSM_EVENT_UNSHARE, LSM_EVENT_USERNS_CREATE};
 use crate::maps::{LSM_EVENT_FILE_IOCTL, LSM_EVENT_DEV_WRITE, LSM_EVENT_EXEC_DENIED, EXEC_DECISION_MAP, AGENT_PID, DEV_WRITE_BLOCK, SIGNAL_ENABLED, should_emit_throttled, block_ip, is_temp_blocked, is_flow_blocked};
-use crate::maps::{policy_bit, is_trusted_exec};
+use crate::maps::{policy_bit, is_trusted_exec, is_trusted_pid};
 use crate::maps::{LSM_EVENT_RWX, LSM_EVENT_MEMFD_EXEC, LSM_EVENT_PTRACE_BLOCK, LSM_EVENT_SUSPICIOUS_CONNECT};
 use antivirus_common::{POLICY_KILL_RWX, POLICY_KILL_MEMFD, POLICY_KILL_PTRACE, POLICY_KILL_C2_PORTS};
 use crate::maps::LSM_EVENT_INODE_UNLINK;
 use crate::maps::LSM_EVENT_INODE_RENAME;
 use crate::maps::{PROT_WRITE, PROT_EXEC, FMODE_WRITE, S_IFBLK};
-use aya_ebpf::helpers::{bpf_get_current_uid_gid, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes};
+use aya_ebpf::helpers::{bpf_get_current_uid_gid, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes, bpf_get_current_task};
 use aya_ebpf::helpers::bpf_d_path;
 use antivirus_common::bindings::{file, task_struct, linux_binprm, super_block, dentry, inode, mm_struct};
 
@@ -344,10 +344,31 @@ pub fn file_mprotect(ctx: LsmContext) -> i32 {
 
     if (reqprot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
         let cur = unsafe { current_exec_key() };
-        let trusted = cur
+        let mut trusted = cur
             .as_ref()
             .map(|k| is_trusted_exec(k))
             .unwrap_or(false);
+        // Confiança por ancestralidade: se o processo (ou seu pai) é
+        // confiável, o RWX do filho (fork do Firefox etc.) passa livre.
+        if !trusted {
+            let pid = bpf_get_current_pid_tgid() as u32;
+            let ppid = unsafe {
+                let task = bpf_get_current_task() as *const task_struct;
+                if task.is_null() {
+                    0
+                } else {
+                    let rp = bpf_probe_read_kernel(&(*task).real_parent)
+                        .unwrap_or(core::ptr::null_mut());
+                    if rp.is_null() {
+                        0
+                    } else {
+                        bpf_probe_read_kernel(&(*rp).tgid).unwrap_or(0) as u32
+                    }
+                }
+            };
+            trusted = is_trusted_pid(pid, ppid);
+        }
+
         if !trusted {
             let deny = policy_bit(POLICY_KILL_RWX) && signal_enabled_and_not_agent();
             if should_emit_throttled(LSM_EVENT_RWX) {
@@ -615,10 +636,29 @@ pub fn mmap_file(ctx: LsmContext) -> i32 {
         let prot = ctx.arg::<u64>(1);
         if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
             let cur = current_exec_key();
-            let trusted = cur
+            let mut trusted = cur
                 .as_ref()
                 .map(|k| is_trusted_exec(k))
                 .unwrap_or(false);
+            // Confiança por ancestralidade (filhos de processo confiável)
+            if !trusted {
+                let pid = bpf_get_current_pid_tgid() as u32;
+                let ppid = {
+                    let task = bpf_get_current_task() as *const task_struct;
+                    if task.is_null() {
+                        0
+                    } else {
+                        let rp = bpf_probe_read_kernel(&(*task).real_parent)
+                            .unwrap_or(core::ptr::null_mut());
+                        if rp.is_null() {
+                            0
+                        } else {
+                            bpf_probe_read_kernel(&(*rp).tgid).unwrap_or(0) as u32
+                        }
+                    }
+                };
+                trusted = is_trusted_pid(pid, ppid);
+            }
             if !trusted {
                 let deny = policy_bit(POLICY_KILL_RWX) && signal_enabled_and_not_agent();
                 if should_emit_throttled(LSM_EVENT_RWX) {

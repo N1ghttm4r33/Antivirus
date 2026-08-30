@@ -150,16 +150,75 @@ pub fn policy_bit(bit: u32) -> bool {
     }
 }
 
-/// Binários confiáveis (ExecKey -> 1). Alimentado pelo userspace quando o
-/// binário é verificado (pacote-owned íntegro / allowlist). O hook RWX
-/// consulta este mapa para NUNCA punir JITs legítimos (V8, JVM, Mesa).
+/// Decisão de confiança para um binário, com expiração (TTL).
+/// O userspace insere `trusted` com um `expires_at` (ktime_ns = CLOCK_MONOTONIC):
+/// a confiança RENOVA a cada execução consistente (recebe TTL novo) e expira se
+/// o binário parar de ser usado — o hook volta a observá-lo e o userspace
+/// re-executa o scan on-demand.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrustDecision {
+    pub trusted: u8,
+    pub expires_at: u64, // ktime_ns (CLOCK_MONOTONIC)
+}
+
+/// Binários confiáveis (ExecKey -> TrustDecision). Alimentado pelo userspace
+/// quando o binário é verificado: pacote-owned íntegro (TTL longo) ou scan
+/// on-demand limpo (hash + ELiF + YARA, TTL curto). O hook RWX consulta este
+/// mapa para NUNCA punir JITs legítimos (V8, JVM, Mesa). Entradas expiram e
+/// são removidas; sem confiança o binário é tratado como não verificado.
 #[map(name = "TRUSTED_EXEC")]
-pub static mut TRUSTED_EXEC: LruHashMap<ExecKey, u8> =
+pub static mut TRUSTED_EXEC: LruHashMap<ExecKey, TrustDecision> =
     LruHashMap::with_max_entries(16384, 0);
 
 #[inline(always)]
 pub fn is_trusted_exec(key: &ExecKey) -> bool {
-    unsafe { TRUSTED_EXEC.get(key).map(|v| *v != 0).unwrap_or(false) }
+    unsafe {
+        match TRUSTED_EXEC.get(key) {
+            Some(v) => {
+                let now = bpf_ktime_get_ns();
+                if v.expires_at >= now {
+                    v.trusted != 0
+                } else {
+                    // Expirado: remove para manter o mapa enxuto e volta a
+                    // observar o binário até o userspace renovar.
+                    let _ = TRUSTED_EXEC.remove(key);
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+}
+
+/// PIDs de processos confiáveis (cujo binário foi verificado como legítimo).
+/// Quando um processo confiável faz fork, os filhos herdam a confiança via
+/// `is_trusted_pid` (verifica PID atual + parent). Isso captura filhos do
+/// Firefox (`Web Content`, `DOM Worker`, etc.), que nunca geram exec mas
+/// fazem RWX via JIT.
+#[map(name = "TRUSTED_PID")]
+pub static mut TRUSTED_PID: aya_ebpf::maps::HashMap<u32, u8> =
+    aya_ebpf::maps::HashMap::with_max_entries(16384, 0);
+
+#[inline(always)]
+pub fn is_trusted_pid(pid: u32, parent_tgid: u32) -> bool {
+    unsafe {
+        if TRUSTED_PID.get(&pid).map(|v| *v != 0).unwrap_or(false) {
+            return true;
+        }
+        if parent_tgid > 0 && parent_tgid != pid {
+            TRUSTED_PID.get(&parent_tgid).map(|v| *v != 0).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+}
+
+#[inline(always)]
+pub fn mark_trusted_pid(pid: u32) {
+    unsafe {
+        let _ = TRUSTED_PID.insert(&pid, &1u8, 0);
+    }
 }
 
 /// Contadores de descarte por RingBuf (per-CPU):
