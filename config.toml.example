@@ -4,6 +4,19 @@
 iface = "wlp3s0"
 
 # ---------------------------------------------------------------------------
+# YARA (on-demand)
+# ---------------------------------------------------------------------------
+# `rules` aponta para o arquivo COMPILADO (.yarc) das regras YARA, que o agente
+# desserializa via `Rules::deserialize`. A mesma `<arquivo>.sig` (assinatura
+# ed25519, gerada pelo antivirus-signer) é verificada antes do uso.
+# OBS: use o arquivo COMPILADO (ex.: data/packers.yarc), NÃO o fonte .yar —
+# um .yar exigiria compilação em runtime (Rules::compile), o que não é o caso aqui.
+[yara]
+rules = "data/packers.yarc"
+max_scan_bytes = 67108864   # arquivos acima deste tamanho ignorados pelo YARA
+enabled = true
+
+# ---------------------------------------------------------------------------
 # Enforcement síncrono no kernel (LSM hooks)
 # ---------------------------------------------------------------------------
 # O `features.bpf_signal` é a CAPACIDADE geral de containment (kill/deny no
@@ -67,7 +80,7 @@ grace_hours   = 168    # janela de grace da reputação antes de promover (7 dia
 # vez por dia também re-chaca os trusteds/verificados p/ detectar tampering.
 [scan]
 periodic_enabled = true   # liga/desliga o actor
-periodic_secs    = 60     # intervalo entre ciclos de amostragem aleatória
+periodic_secs    = 300    # intervalo entre ciclos (default: 5 min — mais leve que 60s)
 sample_per_cycle = 8      # máx de bins amostrados por ciclo
 daily_secs       = 86400  # intervalo da varredura completa (inclui trusteds)
 

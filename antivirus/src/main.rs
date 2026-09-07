@@ -27,6 +27,7 @@ mod threat_engine;
 mod tls_fingerprint;
 mod trust_gate;
 mod types;
+mod yara_rules;
 
 pub use types::{
     BlockCmd, Decision, ExecDecision, ExecKey, HyperscanNetEvent, HyperscanRule, HyperscanScoreState,
@@ -525,6 +526,15 @@ async fn main() -> anyhow::Result<()> {
 
     let local = tokio::task::LocalSet::new();
     local.run_until(async {
+        // Carrega as regras YARA COMPILADAS UMA única vez (verifica assinatura
+        // ed25519 e desserializa a `.yarc`). A mesma cópia via `Arc` é passada
+        // ao `trust_scan_actor` e ao `yara_actor` — desserializar em cada actor
+        // DUPLICARIA a memória das regras. `None` = desabilitado/arquivo
+        // ausente/inválido; os actors seguem sem YARA (degraded).
+        let cfg_yara_clone = cfg_yara.clone();
+        let integrity_clone = integrity_mode;
+        let yara_rules = crate::yara_rules::get_rules(&cfg_yara_clone, integrity_clone).await;
+
         // Loader do AbuseIPDB
         tokio::spawn(async move {
             match load_abuseipdb(block_tx_abuse, integrity_mode).await {
@@ -553,7 +563,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(trust_scan_actor(
             cfg.trust.scan_on_exec,
             db.clone(),
-            cfg.yara.clone(),
+            yara_rules.clone(),
             allowlist.clone(),
             trusted_exec.clone(),
             event_tx.clone(),
@@ -599,7 +609,7 @@ async fn main() -> anyhow::Result<()> {
                     event_tx.clone(),
                     cfg_yara,
                     Duration::from_secs(yara_timeout),
-                    integrity_mode,
+                    yara_rules.clone(),
                 ).await {
                     warn!("yara actor exited: {err}");
                 }

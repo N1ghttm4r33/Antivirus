@@ -93,7 +93,7 @@ async fn renew_kernel_trust(
 pub async fn trust_scan_actor(
     enabled: bool,
     db: Option<Arc<HashSignatureDB>>,
-    cfg: crate::config::YaraConfig,
+    rules: Option<Arc<yara_x::Rules>>,
     allow: Arc<Allowlist>,
     trusted_exec: Option<
         Arc<tokio::sync::Mutex<aya::maps::HashMap<MapData, ExecKey, ExecTrust>>>,
@@ -102,7 +102,7 @@ pub async fn trust_scan_actor(
     mut rx: mpsc::Receiver<TrustJob>,
     ttl_secs: u64,
 ) -> anyhow::Result<()> {
-    use yara_x::{Rules, Scanner};
+    use yara_x::Scanner;
 
     // Observador mantido vivo (mesmo com o scan desativado) para drenar o
     // canal e não inflar o contador de channel_blocked do hash_actor.
@@ -112,9 +112,9 @@ pub async fn trust_scan_actor(
         return Ok(());
     }
 
-    // Regras YARA carregadas sob demanda (pesadas), uma única vez.
-    let mut rules: Option<Arc<Rules>> = None;
-    let rules_path = std::path::PathBuf::from(&cfg.rules);
+    // Regras YARA compartilhadas (cópia única carregada em main). `None` segue
+    // sem YARA no gate (degraded), sem duplicar o deserialize em memória.
+    let rules = rules;
     let mut last_temp_log = Instant::now();
 
     while let Some(job) = rx.recv().await {
@@ -267,30 +267,9 @@ pub async fn trust_scan_actor(
                 Ok(None) => {}
             }
 
-            // 5) YARA: qualquer match = NÃO confia.
-            if scan_clean && cfg.enabled {
-                if rules.is_none() {
-                    match tokio::fs::read(&rules_path).await {
-                        Ok(b) => match Rules::deserialize(&b) {
-                            Ok(r) => {
-                                rules = Some(Arc::new(r));
-                                log::info!(
-                                    "TRUST_GATE: regras YARA carregadas on-demand ({:?})",
-                                    rules_path
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!("TRUST_GATE: falha ao desserializar regras YARA: {e}")
-                            }
-                        },
-                        Err(e) => {
-                            log::warn!(
-                                "TRUST_GATE: falha ao ler regras YARA {:?}: {e}; sem YARA no gate",
-                                rules_path
-                            );
-                        }
-                    }
-                }
+            // 5) YARA: qualquer match = NÃO confia. Usa as regras JÁ carregadas
+            //    (cópia única compartilhada); sem elas, segue sem YARA no gate.
+            if scan_clean {
                 if let Some(rs) = rules.as_ref() {
                     let opened = match crate::secure_open::open_read_analysis(Path::new(&job.path)) {
                         crate::secure_open::OpenGuard::Ok(f) => Some(f),

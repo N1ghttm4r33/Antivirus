@@ -116,7 +116,7 @@ pub struct YaraConfig {
 impl Default for YaraConfig {
     fn default() -> Self {
         Self {
-            rules: "data/yara/rules.compiled".into(),
+            rules: "data/packers.yarc".into(),
             max_scan_bytes: 64 * 1024 * 1024,
             enabled: true,
         }
@@ -345,7 +345,7 @@ impl Default for ScanConfig {
     fn default() -> Self {
         Self {
             periodic_enabled: true,
-            periodic_secs: 60,
+            periodic_secs: 300, // 5 min entre ciclos de amostragem aleatória
             sample_per_cycle: 8,
             daily_secs: 24 * 3600,
         }

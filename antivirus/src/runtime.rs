@@ -606,14 +606,18 @@ pub async fn lsm_reader(
     }
 }
 
-/// Scanner YARA on-demand: as regras (pesadas) só são carregadas/desserializadas
-/// quando o primeiro job chega, e ficam em cache para os jobs seguintes.
+/// Scanner YARA on-demand: usa a cópia ÚNICA de regras compiladas (`Arc<Rules>`)
+/// carregada por `crate::yara_rules::get_rules` — desserializar o arquivo
+/// compilado em cada actor dobraria (ou mais) o consumo de RAM.
+///
+/// Se `rules` for `None` (YARA desabilitado/arquivo indisponível), o actor apenas
+/// drena o canal para não inflar `channel_blocked`, sem escanear nada.
 pub async fn yara_actor(
     mut rx: mpsc::Receiver<ScanJob>,
     tx: mpsc::Sender<ThreatEvent>,
     cfg: crate::config::YaraConfig,
     scan_timeout: std::time::Duration,
-    integrity_mode: crate::config::IntegrityMode,
+    rules: Option<std::sync::Arc<yara_x::Rules>>,
 ) -> anyhow::Result<()> {
     use std::collections::HashSet;
 
@@ -622,35 +626,16 @@ pub async fn yara_actor(
         return Ok(());
     }
 
+    // Regras indisponíveis: drena o canal para não estourar o backpressure.
+    let Some(rules) = rules else {
+        log::warn!("YARA desativado: regras indisponíveis; drenando jobs.");
+        while let Some(_job) = rx.recv().await {}
+        return Ok(());
+    };
+
     let mut seen = HashSet::<[u8; 32]>::new();
-    // Regras compiladas em cache — carregadas apenas quando o 1º job chegar
-    // (evita manter o scanner ativo/consumindo memória sem necessidade).
-    let mut cached_rules: Option<yara_x::Rules> = None;
-    let rules_path = Path::new(&cfg.rules);
 
     while let Some(job) = rx.recv().await {
-        // Carrega as regras sob demanda (uma única vez).
-        if cached_rules.is_none() {
-            // Verificação de integridade (assinatura ed25519) das regras
-            // compiladas ANTES de desserializar/usar o conteúdo.
-            crate::integrity::verify_or(rules_path, integrity_mode)?;
-            let rules_bytes = match tokio::fs::read(rules_path).await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    log::warn!("falha ao ler regras YARA {:?}: {err}; YARA desativado", rules_path);
-                    return Ok(());
-                }
-            };
-            match yara_x::Rules::deserialize(&rules_bytes) {
-                Ok(r) => cached_rules = Some(r),
-                Err(err) => {
-                    log::warn!("falha ao desserializar regras YARA: {err}");
-                    return Ok(());
-                }
-            }
-            log::info!("Regras YARA carregadas on-demand (primeiro job recebido).");
-        }
-
         // Abertura SEGURA (openat2 + RESOLVE_NO_SYMLINKS): evita TOCTOU/symlink-
         // swap entre a checagem de tamanho e o mmap. Path recusado/ilegível é
         // pulado (o threat_engine recebe o SymlinkEscape pela via do trust_gate
@@ -684,8 +669,7 @@ pub async fn yara_actor(
             continue;
         }
 
-        let rules = cached_rules.as_ref().expect("regras carregadas acima");
-        let mut scanner = yara_x::Scanner::new(rules);
+        let mut scanner = yara_x::Scanner::new(rules.as_ref());
 
         // Timeout por scan para não travar o actor em arquivos patológicos.
         let res = match tokio::time::timeout(scan_timeout, async { scanner.scan(&mmap).map_err(|e| e.to_string()) }).await {

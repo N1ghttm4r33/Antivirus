@@ -1,0 +1,7 @@
+[package]
+name = "yara_check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+yara-x = "0.14.0"
